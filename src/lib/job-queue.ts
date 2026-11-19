@@ -109,6 +109,9 @@ class JobManager {
     // Pastikan status file fisik terverifikasi
     if (runtime.job.status === 'completed' && runtime.job.outputFilepath) {
       runtime.job.fileExists = fs.existsSync(runtime.job.outputFilepath);
+      if (runtime.job.subtitleFilepath) {
+        runtime.job.subtitleFileExists = fs.existsSync(runtime.job.subtitleFilepath);
+      }
     }
 
     return runtime.job;
@@ -120,6 +123,9 @@ class JobManager {
       .map((r) => {
         if (r.job.status === 'completed' && r.job.outputFilepath) {
           r.job.fileExists = fs.existsSync(r.job.outputFilepath);
+          if (r.job.subtitleFilepath) {
+            r.job.subtitleFileExists = fs.existsSync(r.job.subtitleFilepath);
+          }
         }
         return r.job;
       })
@@ -339,8 +345,13 @@ class JobManager {
         // hanya dipakai untuk pilihan 'best' (tanpa batas).
         args.push('-f', 'bv*+ba/b/best');
       } else {
-        // Default best
-        args.push('-f', 'bv*+ba/b / best');
+        // Default best (Otomatis): dibatasi 1080p sejak perbaikan
+        // 2026-11-16, sejalan dengan estimasi di media-service.ts.
+        // Tanpa batas, video 4K diunduh 2160p (mis. 722 MB lawan
+        // 1080p 134 MB) dan selisihnya dilaporkan jomplang. Estimasi
+        // dan selector harus selalu sama, kalau tidak salah satunya
+        // berbohong.
+        args.push('-f', 'bv*[height<=1080]+ba/b[height<=1080]');
       }
       args.push('--merge-output-format', 'mp4');
 
@@ -533,6 +544,26 @@ class JobManager {
           job.outputSize = stats.size;
           job.outputSizeFormatted = formatBytes(stats.size);
           job.fileExists = true;
+          // Perbaikan subtitle 2026-11-16: berkas subtitle terpisah
+          // (--write-subs) memang selalu ditulis yt-dlp ke disk, tapi
+          // tidak pernah ditawarkan ke pengguna karena job hanya punya
+          // satu output. Cari berkasnya dan catat, supaya UI bisa
+          // menampilkan tombol unduh subtitle. Hanya bila subtitle
+          // masih diminta pada percobaan yang berhasil ini: kalau
+          // percobaan sebelumnya gagal lalu retry tanpa subtitle
+          // (subtitleLang dikosongkan), berkas sisa percobaan gagal
+          // tidak boleh ikut ditawarkan.
+          if (job.subtitleLang && job.subtitleLang !== 'none') {
+            const subtitleFile = this.resolveSubtitleFile(runtime);
+            if (subtitleFile) {
+              const subStats = fs.statSync(subtitleFile);
+              job.subtitleFilepath = subtitleFile;
+              job.subtitleFilename = path.basename(subtitleFile);
+              job.subtitleFileSize = subStats.size;
+              job.subtitleFileSizeFormatted = formatBytes(subStats.size);
+              job.subtitleFileExists = true;
+            }
+          }
           // Pastikan preview sementara dihapus setelah proses unduh selesai
           deletePreviewMedia(job.url);
         } else {
@@ -673,6 +704,54 @@ class JobManager {
     }
 
     return null;
+  }
+
+  // Temukan berkas subtitle terpisah milik job ini (.srt/.vtt/dll).
+  // yt-dlp menulisnya dengan pola nama yang sama dengan video
+  // ("Judul [job_id].en.srt"), dan baris Destination-nya juga masuk
+  // ke outputCandidates. Utamakan .srt lalu .vtt, supaya kalau ada
+  // dua berkas, yang ditawarkan adalah format paling umum. Hanya
+  // berkas milik job ini (kandidat stdout job ini, atau nama yang
+  // memuat ID job) yang boleh diklaim, mengikuti aturan P2 yang sama
+  // seperti resolveFinalOutputFile.
+  private resolveSubtitleFile(runtime: JobRuntime): string | null {
+    const config = getConfig();
+    const subtitleExts = ['.srt', '.vtt', '.ass', '.ssa', '.sbv', '.lrc', '.sub'];
+    const rank = (filePath: string) => {
+      const ext = path.extname(filePath).toLowerCase();
+      const idx = subtitleExts.indexOf(ext);
+      return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+    };
+    const isValid = (filePath: string) => {
+      try {
+        return fs.existsSync(filePath) && fs.statSync(filePath).size > 0 && rank(filePath) !== Number.MAX_SAFE_INTEGER;
+      } catch {
+        return false;
+      }
+    };
+
+    const found: string[] = [];
+
+    // 1. Kandidat dari stdout job ini sendiri (baris Destination).
+    for (const cand of runtime.outputCandidates) {
+      if (isValid(cand)) found.push(cand);
+    }
+
+    // 2. Scan direktori untuk berkas ber-ID job dengan ekstensi subtitle.
+    try {
+      const files = fs.readdirSync(config.downloadDir);
+      for (const file of files) {
+        if (!file.includes(runtime.job.id)) continue;
+        const full = path.join(config.downloadDir, file);
+        if (isValid(full) && !found.includes(full)) found.push(full);
+      }
+    } catch {
+      // Abaikan
+    }
+
+    if (found.length === 0) return null;
+    found.sort((a, b) => rank(a) - rank(b));
+    return found[0];
   }
 
   // Verifikasi dan sinkronisasi audio-video jika terdapat pergeseran timestamp PTS akibat pemotongan

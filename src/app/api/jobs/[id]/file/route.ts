@@ -31,21 +31,29 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  if (job.status !== 'completed' || !job.outputFilepath) {
+  // ?kind=subtitle melayani berkas subtitle terpisah milik job ini
+  // (perbaikan 2026-11-16). Tanpa parameter, perilaku lama dipertahankan:
+  // berkas media utama. Pemeriksaan sesi, direktori, dan keberadaan file
+  // sama untuk keduanya.
+  const isSubtitle = req.nextUrl.searchParams.get('kind') === 'subtitle';
+  const filepath = isSubtitle ? job.subtitleFilepath : job.outputFilepath;
+  const storedFilename = isSubtitle ? job.subtitleFilename : job.outputFilename;
+
+  if (job.status !== 'completed' || !filepath) {
     return NextResponse.json(
-      { success: false, error: 'File unduhan belum selesai diproses atau gagal.' },
+      { success: false, error: isSubtitle ? 'File subtitle tidak tersedia untuk unduhan ini.' : 'File unduhan belum selesai diproses atau gagal.' },
       { status: 400 }
     );
   }
 
-  if (!isPathInside(config.downloadDir, job.outputFilepath)) {
+  if (!isPathInside(config.downloadDir, filepath)) {
     return NextResponse.json(
       { success: false, error: 'Akses ke file ditolak (keamanan direktori).' },
       { status: 403 }
     );
   }
 
-  if (!fs.existsSync(job.outputFilepath)) {
+  if (!fs.existsSync(filepath)) {
     return NextResponse.json(
       { success: false, error: 'File fisik telah dihapus atau dipindahkan dari disk lokal.' },
       { status: 404 }
@@ -53,8 +61,8 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
   }
 
   try {
-    const stats = fs.statSync(job.outputFilepath);
-    const filename = job.outputFilename || path.basename(job.outputFilepath);
+    const stats = fs.statSync(filepath);
+    const filename = storedFilename || path.basename(filepath);
     const ext = path.extname(filename).toLowerCase();
 
     let contentType = 'application/octet-stream';
@@ -62,8 +70,11 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     else if (ext === '.mp3') contentType = 'audio/mpeg';
     else if (ext === '.webm') contentType = 'video/webm';
     else if (ext === '.m4a') contentType = 'audio/mp4';
+    else if (ext === '.srt') contentType = 'application/x-subrip';
+    else if (ext === '.vtt') contentType = 'text/vtt';
+    else if (ext === '.ass' || ext === '.ssa' || ext === '.sbv' || ext === '.lrc' || ext === '.sub') contentType = 'text/plain; charset=utf-8';
 
-    const nodeStream = fs.createReadStream(job.outputFilepath);
+    const nodeStream = fs.createReadStream(filepath);
     const webStream = new ReadableStream({
       start(controller) {
         nodeStream.on('data', (chunk) => controller.enqueue(chunk));

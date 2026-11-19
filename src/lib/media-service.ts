@@ -156,16 +156,26 @@ function estimateOptionSize(
   const duration: number | undefined =
     typeof info?.duration === 'number' && info.duration > 0 ? info.duration : undefined;
 
-  // 1. Cari ukuran audio terbaik
+  // 1. Cari ukuran audio yang BENAR-BENAR dipakai unduhan (ba).
+  // Perbaikan estimasi 2026-11-03: daftar formats dari yt-dlp sudah
+  // terurut menurut preferensi yt-dlp (naik), jadi format TERAKHIR
+  // yang cocok adalah pilihan yt-dlp sendiri — bukan yang terbesar.
+  // Dulu kode ini mengambil audio-only dengan filesize terbesar, yang
+  // belum tentu sama dengan ba yang dipilih yt-dlp saat unduh.
+  // Terverifikasi di video everscape: ba = 251 (opus, 4,54 MB), yaitu
+  // audio-only terakhir di daftar, dan itulah yang dipilih
+  // `bv*+ba` oleh yt-dlp.
   let bestAudioBytes = 0;
-  for (const f of formats) {
-    if (f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none')) {
-      const size = f.filesize || f.filesize_approx;
-      if (typeof size === 'number' && size > bestAudioBytes) {
-        bestAudioBytes = size;
-      } else if (!bestAudioBytes && typeof f.abr === 'number' && duration) {
-        bestAudioBytes = Math.round(((f.abr * 1000) / 8) * duration);
-      }
+  const audioOnlyFormats = formats.filter(
+    (f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none')
+  );
+  if (audioOnlyFormats.length > 0) {
+    const bestAudio = audioOnlyFormats[audioOnlyFormats.length - 1];
+    const size = bestAudio.filesize || bestAudio.filesize_approx;
+    if (typeof size === 'number' && size > 0) {
+      bestAudioBytes = size;
+    } else if (typeof bestAudio.abr === 'number' && duration) {
+      bestAudioBytes = Math.round(((bestAudio.abr * 1000) / 8) * duration);
     }
   }
 
@@ -189,41 +199,88 @@ function estimateOptionSize(
   }
 
   // Jika tipe VIDEO (MP4)
-  const targetHeights: Record<string, number | null> = {
-    best: null,
+  // Perbaikan 2026-11-16: 'best' (Otomatis) dibatasi 1080p, sama
+  // seperti opsi tertinggi lain di UI. Sebelumnya best tanpa batas
+  // (null) sehingga pada video 4K estimasinya format 2160p, mis.
+  // Big Buck Bunny 4K 60fps: best ~689,17 MB lawan 1080p ~128,35 MB
+  // (5,4x), padahal angka itu jujur (yt-dlp memang mengunduh
+  // 401+251 = 722 MB). Selisih itu yang dilaporkan sebagai jomplang.
+  // Satu-satunya cara jujur menutup selisihnya adalah membatasi
+  // best ke 1080p di estimasi DAN di selector unduh (job-queue.ts),
+  // supaya estimasi dan hasil unduhan tetap sama. Video 4K kini
+  // diunduh maksimal 1080p lewat Otomatis.
+  const targetHeights: Record<string, number> = {
+    best: 1080,
     '1080p': 1080,
     '720p': 720,
     '480p': 480,
   };
   const targetH = targetHeights[optionId];
 
+  // Perbaikan estimasi 2026-11-03: kandidat video harus SAMA dengan
+  // format yang dipilih yt-dlp saat unduh (selector job-queue:
+  // bv*[height<=H]+ba/b[height<=H]; best dibatasi 1080 sejak
+  // perbaikan 2026-11-16, jadi best = 1080). Dulu kode ini
+  // mengambil format PERTAMA dengan tinggi terbesar <= target, yang
+  // untuk YouTube biasanya varian m3u8 H264 (bitrate tinggi, tanpa
+  // filesize, estimasi dari vbr jadi membengkak), sementara yt-dlp
+  // saat unduh mengambil format TERAKHIR di daftar yang sudah terurut
+  // preferensi — biasanya varian dash AV1 yang jauh lebih kecil.
+  // Itulah penyebab dua gejala yang dilaporkan pengguna: (1) estimasi
+  // tidak monoton (1080p 515 KB < 720p 861 KB), dan (2) estimasi jauh
+  // di atas ukuran unduhan sebenarnya (Best 3,14 MB vs 1,81 MB,
+  // 720p 861 KB vs 349 KB pada video klip yang sama).
+  // Terverifikasi di video everscape melawan `yt-dlp -J -f`:
+  // best/1080p -> 616 (vp9 Premium) + 251, 720p -> 398 (AV1) + 251,
+  // 480p -> 397 (AV1) + 251 — ketiganya adalah video-only TERAKHIR
+  // dengan tinggi <= target di daftar formats, dan audio TERAKHIR.
   let candidateVideo: any = null;
   const videoStreams = formats.filter((f) => f.vcodec && f.vcodec !== 'none');
+  const videoOnlyStreams = videoStreams.filter((f) => !f.acodec || f.acodec === 'none');
+  const progressiveStreams = videoStreams.filter((f) => f.acodec && f.acodec !== 'none');
 
-  if (targetH === null) {
-    if (videoStreams.length > 0) {
-      candidateVideo = videoStreams.reduce((prev, curr) =>
-        (curr.height || 0) > (prev.height || 0) ? curr : prev
-      );
-    }
+  // Semua opsi kini berbatas tinggi (best = 1080, lihat di atas),
+  // jadi kandidatnya selalu video-only terakhir <= target, dengan
+  // fallback progresif terakhir <= target (selector b[height<=H]).
+  const matchingVideoOnly = videoOnlyStreams.filter((f) => (f.height || 0) <= targetH);
+  if (matchingVideoOnly.length > 0) {
+    candidateVideo = matchingVideoOnly[matchingVideoOnly.length - 1];
   } else {
-    const matchingStreams = videoStreams.filter((f) => (f.height || 0) <= targetH);
-    if (matchingStreams.length > 0) {
-      candidateVideo = matchingStreams.reduce((prev, curr) =>
-        (curr.height || 0) > (prev.height || 0) ? curr : prev
-      );
+    const matchingProgressive = progressiveStreams.filter((f) => (f.height || 0) <= targetH);
+    if (matchingProgressive.length > 0) {
+      candidateVideo = matchingProgressive[matchingProgressive.length - 1];
     } else if (videoStreams.length > 0) {
+      // Tidak ada format <= target: unduhan akan gagal dengan jujur
+      // (batas keras P1), tapi tampilkan estimasi stream terkecil
+      // seperti dulu supaya UI tidak kosong mendadak.
       candidateVideo = videoStreams.reduce((prev, curr) =>
         (curr.height || 0) < (prev.height || 0) ? curr : prev
       );
     }
   }
 
+  // Perbaikan estimasi 2026-11-06: kalau kandidat di atas tidak punya
+  // ukuran file pasti (filesize/filesize_approx), jangan hitung dari
+  // vbr x durasi. vbr untuk format m3u8/HLS adalah bitrate puncak,
+  // bukan rata-rata, dan terbukti membengkak sekitar 2x: di everscape,
+  // kandidat 1080p adalah 616 (vp9 Premium, vbr 4849 kbps, tanpa
+  // filesize), estimasi vbr-nya 171.833.384 byte, sementara unduhan
+  // 616+251 yang sebenarnya diukur langsung adalah 86.488.891 byte
+  // (video 78,09 MiB + audio 4,33 MiB), jadi estimasi vbr hampir
+  // 2x ukuran aslinya. Sebagai gantinya, pakai format TERAKHIR dengan
+  // ukuran file pasti pada tinggi yang sama (atau <= target), supaya
+  // estimasi berasal dari ukuran yang terukur, bukan tebakan bitrate
+  // puncak. Di everscape itu 399 (AV1 1080p, 29.235.076 byte), jadi
+  // estimasi 1080p menjadi ~32,21 MB, bukan ~163,87 MB. Catatan jujur:
+  // angka baru ini adalah ukuran stream 1080p normal yang terukur,
+  // bukan ukuran stream Premium yang diunduh yt-dlp; unduhan Premium
+  // yang sebenarnya bisa lebih besar dari estimasi ini (di everscape
+  // 86,49 MB vs estimasi 33,77 MB). Estimasi ini dipilih karena lebih
+  // bisa dibandingkan antar kualitas daripada tebakan bitrate puncak,
+  // sesuai permintaan pengguna. Kalau tidak ada format berukuran pasti
+  // sama sekali, tetap pakai jalur vbr di bawah sebagai jalan terakhir.
   if (candidateVideo && !(candidateVideo.filesize || candidateVideo.filesize_approx)) {
-    const pool =
-      targetH === null
-        ? videoOnlyStreams
-        : videoOnlyStreams.filter((f) => (f.height || 0) <= targetH);
+    const pool = videoOnlyStreams.filter((f) => (f.height || 0) <= targetH);
     const exactPool = pool.filter((f) => f.filesize || f.filesize_approx);
     if (exactPool.length > 0) {
       candidateVideo = exactPool[exactPool.length - 1];
@@ -261,7 +318,10 @@ function estimateOptionSize(
   // Estimasi durasi standar jika bitrate stream spesifik tidak ada
   if (duration) {
     const defaultBitrateMap: Record<string, number> = {
-      best: 4500,
+      // best = 1080 sejak perbaikan 2026-11-16, jadi bitrate
+      // cadangannya disamakan dengan 1080p supaya tidak jomplang
+      // di jalur estimasi durasi ini juga.
+      best: 3800,
       '1080p': 3800,
       '720p': 2000,
       '480p': 850,
@@ -437,7 +497,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
             label: 'Kualitas Terbaik (Otomatis)',
             format: 'mp4',
             type: 'video',
-            description: 'Menggabungkan resolusi video tertinggi dan audio terbaik yang tersedia.',
+            description: 'Kualitas terbaik hingga 1080p dengan audio terbaik yang tersedia.',
             sizeFormatted: estimateOptionSize('best', 'video', info),
           },
           {

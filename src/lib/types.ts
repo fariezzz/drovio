@@ -94,6 +94,15 @@ export interface Job {
   outputFilepath?: string;
   outputSize?: number;
   outputSizeFormatted?: string;
+  // Berkas subtitle terpisah (mis. .srt/.vtt) hasil --write-subs.
+  // Sebelum perbaikan 2026-11-16, berkas ini hanya tersimpan di disk
+  // dan tidak pernah ditawarkan ke pengguna, karena job hanya punya
+  // satu outputFilepath (videonya saja). Diisi saat job selesai.
+  subtitleFilename?: string;
+  subtitleFilepath?: string;
+  subtitleFileSize?: number;
+  subtitleFileSizeFormatted?: string;
+  subtitleFileExists?: boolean;
   errorMessage?: string;
   createdAt: number;
   completedAt?: number;

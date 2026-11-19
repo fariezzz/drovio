@@ -253,6 +253,18 @@ export default function ActiveJobCard({
               <span>{copiedShare ? 'Tautan Disalin!' : 'Bagikan'}</span>
             </button>
 
+            {job.subtitleFilename && job.subtitleFileExists !== false && (
+              <a
+                href={`/api/jobs/${job.id}/file?kind=subtitle`}
+                download={job.subtitleFilename}
+                className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-lg border border-violet-accent/40 bg-violet-muted px-4 py-2 text-xs font-medium text-violet-accent transition-colors hover:border-violet-accent hover:bg-violet-accent hover:text-obsidian-canvas"
+                title={`Unduh berkas subtitle (${job.subtitleFileSizeFormatted || job.subtitleFilename})`}
+              >
+                <Subtitles className="h-4 w-4" />
+                <span>Unduh Subtitle</span>
+              </a>
+            )}
+
             <a
               href={`/api/jobs/${job.id}/file`}
               download={job.outputFilename || true}

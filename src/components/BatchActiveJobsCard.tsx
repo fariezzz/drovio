@@ -15,6 +15,7 @@ import {
   Layers,
   Film,
   Music,
+  Subtitles,
 } from 'lucide-react';
 import { Job } from '@/lib/types';
 
@@ -237,6 +238,18 @@ export default function BatchActiveJobsCard({
                       {copiedId === job.id ? <Check className="h-3 w-3" /> : <Share2 className="h-3 w-3" />}
                       <span>{copiedId === job.id ? 'Disalin' : 'Bagikan'}</span>
                     </button>
+
+                    {job.subtitleFilename && job.subtitleFileExists !== false && (
+                      <a
+                        href={`/api/jobs/${job.id}/file?kind=subtitle`}
+                        download={job.subtitleFilename}
+                        className="flex items-center gap-1 rounded border border-violet-accent/40 bg-violet-muted px-2.5 py-1 text-[11px] font-medium text-violet-accent hover:border-violet-accent hover:bg-violet-accent hover:text-obsidian-canvas transition-colors"
+                        title={`Unduh berkas subtitle (${job.subtitleFileSizeFormatted || job.subtitleFilename})`}
+                      >
+                        <Subtitles className="h-3 w-3" />
+                        <span>Subtitle</span>
+                      </a>
+                    )}
 
                     <a
                       href={`/api/jobs/${job.id}/file`}

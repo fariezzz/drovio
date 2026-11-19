@@ -17,6 +17,7 @@ import {
   Zap,
   Share2,
   Check,
+  Subtitles,
 } from 'lucide-react';
 import { Job } from '@/lib/types';
 
@@ -329,6 +330,19 @@ export default function RecentDownloadsList({
                       >
                         {sharedJobId === job.id ? <Check className="h-3.5 w-3.5 text-emerald-accent" /> : <Share2 className="h-3.5 w-3.5" />}
                       </button>
+                    )}
+
+                    {/* Tombol Unduh Subtitle */}
+                    {isCompleted && fileAvailable && job.subtitleFilename && job.subtitleFileExists !== false && (
+                      <a
+                        href={`/api/jobs/${job.id}/file?kind=subtitle`}
+                        download={job.subtitleFilename}
+                        className="flex items-center gap-1 rounded border border-violet-accent/40 bg-violet-muted px-2.5 py-1 text-xs font-medium text-violet-accent transition-colors hover:border-violet-accent hover:bg-violet-accent hover:text-obsidian-canvas"
+                        title={`Unduh berkas subtitle (${job.subtitleFileSizeFormatted || job.subtitleFilename})`}
+                      >
+                        <Subtitles className="h-3.5 w-3.5" />
+                        <span>Subtitle</span>
+                      </a>
                     )}
 
                     {/* Tombol Unduh Utama */}
