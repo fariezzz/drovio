@@ -18,7 +18,7 @@ import { Job } from '@/lib/types';
 
 interface ActiveJobCardProps {
   job: Job;
-  onCancelJob: (id: string) => void;
+  onCancelJob: (id: string) => void | Promise<boolean | void>;
   onDismiss: () => void;
 }
 
@@ -31,9 +31,14 @@ export default function ActiveJobCard({
   const [isCancelling, setIsCancelling] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
 
+  React.useEffect(() => {
+    setIsCancelling(false);
+  }, [job.id, job.status]);
+
   const handleShare = async () => {
     if (typeof window === 'undefined') return;
-    const downloadUrl = `${window.location.origin}/api/jobs/${job.id}/file`;
+    const shareQuery = job.shareToken ? `?share=${encodeURIComponent(job.shareToken)}` : '';
+    const downloadUrl = `${window.location.origin}/api/jobs/${job.id}/file${shareQuery}`;
 
     if (navigator.share) {
       try {
@@ -55,10 +60,14 @@ export default function ActiveJobCard({
     } catch {}
   };
 
-  const handleConfirmCancel = () => {
+  const handleConfirmCancel = async () => {
     setIsCancelling(true);
-    onCancelJob(job.id);
     setShowConfirmCancel(false);
+    try {
+      await onCancelJob(job.id);
+    } finally {
+      setIsCancelling(false);
+    }
   };
 
   const isCompleted = job.status === 'completed';

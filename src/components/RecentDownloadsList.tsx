@@ -24,6 +24,7 @@ import { Job } from '@/lib/types';
 interface CleanupStatus {
   enabled: boolean;
   retentionMinutes: number;
+  canManageRetention?: boolean;
   lastRunTime?: number;
   lastRunFormatted?: string;
   totalDeletedFiles: number;
@@ -112,7 +113,8 @@ export default function RecentDownloadsList({
   };
 
   const handleShareJob = async (job: Job) => {
-    const fileUrl = `${window.location.origin}/api/jobs/${job.id}/file`;
+    const shareQuery = job.shareToken ? `?share=${encodeURIComponent(job.shareToken)}` : '';
+    const fileUrl = `${window.location.origin}/api/jobs/${job.id}/file${shareQuery}`;
     if (navigator.share) {
       try {
         await navigator.share({
@@ -142,8 +144,18 @@ export default function RecentDownloadsList({
     }
   };
 
+  const formatRetentionLabel = (minutes: number) => {
+    if (minutes <= 0) return 'Simpan Selamanya';
+    if (minutes < 60) return `Hapus otomatis ${minutes} Menit`;
+    const hours = Math.round((minutes / 60) * 10) / 10;
+    return `Hapus otomatis ${hours} Jam`;
+  };
+
   return (
-    <div className="rounded-xl border border-obsidian-border bg-obsidian-surface p-4 sm:p-5 md:p-6 shadow-lg space-y-4">
+    <div
+      id="recent-downloads"
+      className="rounded-xl border border-obsidian-border bg-obsidian-surface p-4 sm:p-5 md:p-6 shadow-lg space-y-4 scroll-mt-20"
+    >
       {/* Header Bar */}
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -179,19 +191,25 @@ export default function RecentDownloadsList({
             <span className="font-medium">Penyimpanan Sementara:</span>
           </div>
 
-          <select
-            value={cleanupStatus?.retentionMinutes ?? 60}
-            onChange={(e) => handleRetentionChange(Number(e.target.value))}
-            className="w-full sm:w-auto rounded border border-obsidian-border bg-obsidian-surface px-2.5 py-1.5 sm:py-1 text-xs text-white focus:border-violet-accent focus:outline-none"
-          >
-            <option value={15}>Hapus otomatis 15 Menit</option>
-            <option value={30}>Hapus otomatis 30 Menit</option>
-            <option value={60}>Hapus otomatis 1 Jam (Bawaan)</option>
-            <option value={180}>Hapus otomatis 3 Jam</option>
-            <option value={360}>Hapus otomatis 6 Jam</option>
-            <option value={1440}>Hapus otomatis 24 Jam</option>
-            <option value={0}>Simpan Selamanya</option>
-          </select>
+          {cleanupStatus?.canManageRetention === false ? (
+            <span className="rounded border border-obsidian-border bg-obsidian-surface px-2.5 py-1 text-xs text-obsidian-muted">
+              {formatRetentionLabel(cleanupStatus.retentionMinutes)}
+            </span>
+          ) : (
+            <select
+              value={cleanupStatus?.retentionMinutes ?? 60}
+              onChange={(e) => handleRetentionChange(Number(e.target.value))}
+              className="w-full sm:w-auto rounded border border-obsidian-border bg-obsidian-surface px-2.5 py-1.5 sm:py-1 text-xs text-white focus:border-violet-accent focus:outline-none"
+            >
+              <option value={15}>Hapus otomatis 15 Menit</option>
+              <option value={30}>Hapus otomatis 30 Menit</option>
+              <option value={60}>Hapus otomatis 1 Jam (Bawaan)</option>
+              <option value={180}>Hapus otomatis 3 Jam</option>
+              <option value={360}>Hapus otomatis 6 Jam</option>
+              <option value={1440}>Hapus otomatis 24 Jam</option>
+              <option value={0}>Simpan Selamanya</option>
+            </select>
+          )}
         </div>
 
         <button
@@ -274,6 +292,19 @@ export default function RecentDownloadsList({
                 <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto pt-2 sm:pt-0 border-t border-obsidian-border/30 sm:border-t-0 shrink-0">
                   {/* Status Badge */}
                   <div>
+                    {(job.status === 'pending' ||
+                      job.status === 'downloading' ||
+                      job.status === 'processing') && (
+                      <span className="inline-flex items-center gap-1 rounded bg-violet-muted px-2 py-0.5 text-[11px] font-medium text-violet-accent border border-violet-accent/30">
+                        <RotateCw className="h-3 w-3 animate-spin" />
+                        {job.status === 'pending'
+                          ? 'Menunggu'
+                          : job.status === 'processing'
+                          ? 'Memproses'
+                          : `${Math.round(job.progress || 0)}%`}
+                      </span>
+                    )}
+
                     {isCompleted && fileAvailable && (
                       <span className="inline-flex items-center gap-1 rounded bg-emerald-muted px-2 py-0.5 text-[11px] font-medium text-emerald-accent border border-emerald-accent/30">
                         <CheckCircle2 className="h-3 w-3" /> Siap Diunduh

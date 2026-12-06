@@ -6,13 +6,13 @@
     "dev": "next dev -H 0.0.0.0 -p 48888",
     "build": "next build",
     "start": "next start -H 0.0.0.0 -p 48888",
-    "lint": "next lint",
-    "test": "node --test"
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./tests/register-ts.mjs --test"
   },
   "dependencies": {
     "clsx": "^2.1.1",
     "lucide-react": "^0.475.0",
-    "next": "^14.2.24",
+    "next": "^16.5.0",
     "pdf-lib": "^1.17.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -24,7 +24,7 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "autoprefixer": "^10.4.20",
-    "postcss": "^8.5.2",
+    "postcss": "^8.5.34",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3"
   }

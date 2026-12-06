@@ -1,22 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getJobManager } from '@/lib/job-queue';
-import {
-  getOrCreateSessionId,
-  setPrivateSessionCookie,
-} from '@/lib/private-history';
+import { getOrCreateSessionId, setPrivateSessionCookie } from '@/lib/private-history';
 import { canAccessPrivateJob, toPublicJob } from '@/lib/job-access';
 
 export const dynamic = 'force-dynamic';
 
 interface RouteContext {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 }
 
 export async function GET(req: NextRequest, { params }: RouteContext) {
+  const { id } = await params;
   const { sessionId, isNew } = getOrCreateSessionId(req);
-  const job = getJobManager().getJob(params.id);
+  const job = getJobManager().getJob(id);
 
   if (!job || !canAccessPrivateJob(job.ownerSessionId, sessionId)) {
     return NextResponse.json(
@@ -42,9 +40,10 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
 }
 
 export async function DELETE(req: NextRequest, { params }: RouteContext) {
+  const { id } = await params;
   const { sessionId, isNew } = getOrCreateSessionId(req);
   const manager = getJobManager();
-  const job = manager.getJob(params.id);
+  const job = manager.getJob(id);
 
   if (!job || !canAccessPrivateJob(job.ownerSessionId, sessionId)) {
     return NextResponse.json(
@@ -53,7 +52,7 @@ export async function DELETE(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  const result = manager.cancelJob(params.id);
+  const result = manager.cancelJob(id);
   if (!result.success) {
     return NextResponse.json(
       { success: false, error: result.message },
@@ -61,10 +60,11 @@ export async function DELETE(req: NextRequest, { params }: RouteContext) {
     );
   }
 
+  const updatedJob = manager.getJob(id);
   const response = NextResponse.json({
     success: true,
     message: result.message,
-    data: manager.getJob(params.id) ? toPublicJob(manager.getJob(params.id)!) : undefined,
+    data: updatedJob ? toPublicJob(updatedJob) : undefined,
   });
   if (isNew) setPrivateSessionCookie(response, sessionId, req.nextUrl.protocol === 'https:');
   return response;

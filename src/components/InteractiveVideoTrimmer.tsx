@@ -23,24 +23,47 @@ interface InteractiveVideoTrimmerProps {
   onChange: (start: number, end: number) => void;
 }
 
-// Format waktu menjadi mm:ss.s (seperti 00:09.8 atau 01:24.3)
+// Format waktu menjadi hh:mm:ss.s (jika >= 1 jam) atau mm:ss.s (seperti 00:09.8)
 export function formatTimeWithSubseconds(sec: number): string {
   if (isNaN(sec) || sec < 0) return '00:00.0';
-  const mins = Math.floor(sec / 60);
-  const remainingSec = sec % 60;
-  const secs = Math.floor(remainingSec);
-  const tenths = Math.floor((remainingSec - secs) * 10);
+  const roundedTenths = Math.round(sec * 10);
+  const tenths = roundedTenths % 10;
+  const totalSec = Math.floor(roundedTenths / 10);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
 
   const pad = (n: number) => n.toString().padStart(2, '0');
+  if (hrs > 0) {
+    return `${pad(hrs)}:${pad(mins)}:${pad(secs)}.${tenths}`;
+  }
   return `${pad(mins)}:${pad(secs)}.${tenths}`;
+}
+
+// Timestamp presisi sepersepuluh detik (HH:MM:SS.d) untuk argumen --download-sections yt-dlp
+export function formatTrimTimestamp(sec: number): string {
+  if (isNaN(sec) || sec < 0) return '00:00:00';
+  const roundedTenths = Math.round(sec * 10);
+  const tenths = roundedTenths % 10;
+  const totalSec = Math.floor(roundedTenths / 10);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  const base = `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  return tenths > 0 ? `${base}.${tenths}` : base;
 }
 
 export function formatTimeStandard(sec: number): string {
   if (isNaN(sec) || sec < 0) return '00:00';
   const total = Math.floor(sec);
-  const mins = Math.floor(total / 60);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
   const secs = total % 60;
   const pad = (n: number) => n.toString().padStart(2, '0');
+  if (hrs > 0) {
+    return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  }
   return `${pad(mins)}:${pad(secs)}`;
 }
 
@@ -83,6 +106,9 @@ export default function InteractiveVideoTrimmer({
   // 1. Dapatkan sumber video aktual dari backend untuk elemen HTML5 <video>
   useEffect(() => {
     let isCancelled = false;
+    let isResolved = false;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
+    let fallbackTimeout: ReturnType<typeof setTimeout> | null = null;
 
     // Jika mediaUrl adalah Object URL (unggah lokal file) atau file lokal yang langsung didukung browser
     if (mediaUrl.startsWith('blob:') || mediaUrl.startsWith('data:')) {
@@ -91,7 +117,6 @@ export default function InteractiveVideoTrimmer({
       return;
     }
 
-    // Untuk URL publik (YouTube, direct MP4, dsb.), gunakan backend stream endpoint
     setIsLoadingStream(true);
     setStreamError(null);
 
@@ -99,7 +124,6 @@ export default function InteractiveVideoTrimmer({
       try {
         const streamEndpoint = `/api/media/stream?url=${encodeURIComponent(mediaUrl)}`;
 
-        // Periksa status kesiapan preview aktual
         const statusRes = await fetch(
           `/api/media/preview-status?url=${encodeURIComponent(mediaUrl)}`
         );
@@ -108,13 +132,13 @@ export default function InteractiveVideoTrimmer({
         if (isCancelled) return;
 
         if (statusData.ready) {
+          isResolved = true;
           setStreamSrc(streamEndpoint);
           setIsLoadingStream(false);
         } else {
-          // Jika backend sedang menyiapkan video aktual, poll berkala hingga siap
-          const pollInterval = setInterval(async () => {
-            if (isCancelled) {
-              clearInterval(pollInterval);
+          pollInterval = setInterval(async () => {
+            if (isCancelled || isResolved) {
+              if (pollInterval) clearInterval(pollInterval);
               return;
             }
             try {
@@ -122,21 +146,20 @@ export default function InteractiveVideoTrimmer({
                 `/api/media/preview-status?url=${encodeURIComponent(mediaUrl)}`
               );
               const checkData = await checkRes.json().catch(() => ({}));
-              if (checkData.ready) {
-                clearInterval(pollInterval);
-                if (!isCancelled) {
-                  setStreamSrc(streamEndpoint);
-                  setIsLoadingStream(false);
-                }
+              if (checkData.ready && !isCancelled && !isResolved) {
+                isResolved = true;
+                if (pollInterval) clearInterval(pollInterval);
+                if (fallbackTimeout) clearTimeout(fallbackTimeout);
+                setStreamSrc(streamEndpoint);
+                setIsLoadingStream(false);
               }
             } catch {}
           }, 1500);
 
-          // Batasi polling maksimal 30 detik
-          setTimeout(() => {
-            clearInterval(pollInterval);
-            if (!isCancelled && isLoadingStream) {
-              // Jika timeout, gunakan streamEndpoint langsung
+          fallbackTimeout = setTimeout(() => {
+            if (pollInterval) clearInterval(pollInterval);
+            if (!isCancelled && !isResolved) {
+              isResolved = true;
               setStreamSrc(streamEndpoint);
               setIsLoadingStream(false);
             }
@@ -155,6 +178,8 @@ export default function InteractiveVideoTrimmer({
 
     return () => {
       isCancelled = true;
+      if (pollInterval) clearInterval(pollInterval);
+      if (fallbackTimeout) clearTimeout(fallbackTimeout);
     };
   }, [mediaUrl]);
 

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { Download, HardDrive, Menu, X, Zap, Sun, Moon, RefreshCw } from 'lucide-react';
+import { Download, HardDrive, Zap, Sun, Moon, RefreshCw } from 'lucide-react';
 
 interface NavbarProps {
   activeTab: 'downloader' | 'compressor' | 'converter';
@@ -14,7 +14,6 @@ export default function Navbar({
   onSelectTab,
   onScrollToHistory,
 }: NavbarProps) {
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
 
   // Inisialisasi tema dari status class documentElement

@@ -107,6 +107,8 @@ export interface Job {
   createdAt: number;
   completedAt?: number;
   fileExists?: boolean;
+  // Token HMAC bertanda tangan agar tautan tombol "Bagikan" dapat dibuka lintas perangkat
+  shareToken?: string;
 }
 
 export interface SystemHealth {

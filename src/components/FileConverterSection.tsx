@@ -19,7 +19,7 @@ import {
   Share2,
   Check,
 } from 'lucide-react';
-import { ConversionCategory, ConversionResult } from '@/lib/converter/types';
+import { ConversionCategory, PublicConversionResult } from '@/lib/converter/types';
 
 interface AvailableFile {
   filename: string;
@@ -38,7 +38,7 @@ export default function FileConverterSection() {
   const [targetFormat, setTargetFormat] = useState<string>('mp4');
   const [isConverting, setIsConverting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [result, setResult] = useState<ConversionResult | null>(null);
+  const [result, setResult] = useState<PublicConversionResult | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
 
   const [availableDownloads, setAvailableDownloads] = useState<AvailableFile[]>([]);
@@ -63,10 +63,11 @@ export default function FileConverterSection() {
 
   const detectCategory = (filename: string): ConversionCategory => {
     const ext = filename.toLowerCase().split('.').pop() || '';
-    if (['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'tiff', 'bmp'].includes(ext)) return 'image';
-    if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'wmv'].includes(ext)) return 'video';
-    if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) return 'audio';
-    return 'image';
+    if (['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'tiff', 'tif', 'bmp', 'ico'].includes(ext)) return 'image';
+    if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'wmv', 'm4v', '3gp'].includes(ext)) return 'video';
+    if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'wma', 'opus'].includes(ext)) return 'audio';
+    if (ext === 'pdf') return 'document';
+    return 'other';
   };
 
   const getDefaultFormat = (cat: ConversionCategory) => {
@@ -77,6 +78,8 @@ export default function FileConverterSection() {
         return 'mp4';
       case 'audio':
         return 'mp3';
+      case 'document':
+        return 'pdf';
       default:
         return 'mp4';
     }
@@ -163,7 +166,8 @@ export default function FileConverterSection() {
 
   const handleShare = async () => {
     if (typeof window === 'undefined' || !result) return;
-    const downloadUrl = `${window.location.origin}/api/convert/${result.id}/file`;
+    const shareQuery = result.shareToken ? `?share=${encodeURIComponent(result.shareToken)}` : '';
+    const downloadUrl = `${window.location.origin}/api/convert/${result.id}/file${shareQuery}`;
 
     if (navigator.share) {
       try {
@@ -305,7 +309,17 @@ export default function FileConverterSection() {
           <div className="flex items-center justify-between rounded-lg border border-obsidian-border bg-obsidian-lowest p-3.5">
             <div className="flex items-center gap-3 min-w-0">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-obsidian-elevated border border-obsidian-border text-violet-accent">
-                {category === 'video' ? <Film className="h-5 w-5" /> : category === 'audio' ? <Music className="h-5 w-5" /> : <ImageIcon className="h-5 w-5" />}
+                {category === 'video' ? (
+                  <Film className="h-5 w-5" />
+                ) : category === 'audio' ? (
+                  <Music className="h-5 w-5" />
+                ) : category === 'document' ? (
+                  <FileText className="h-5 w-5 text-crimson-accent" />
+                ) : category === 'other' ? (
+                  <FileArchive className="h-5 w-5 text-amber-400" />
+                ) : (
+                  <ImageIcon className="h-5 w-5" />
+                )}
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-white truncate max-w-md">

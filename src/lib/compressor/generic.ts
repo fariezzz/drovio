@@ -1,5 +1,5 @@
 import zlib from 'zlib';
-import { GenericCompressionOptions } from './types';
+import type { GenericCompressionOptions } from './types';
 
 export function compressGeneric(
   inputBuffer: Buffer,

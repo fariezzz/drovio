@@ -3,17 +3,18 @@ import path from 'path';
 import { getConfig } from '../config';
 import { sanitizeWindowsFilename, isPathInside } from '../security';
 import { formatBytes } from '../media-service';
+import { createShareToken } from '../share-token';
 import { compressImage } from './image';
 import { compressPdf } from './pdf';
 import { compressVideo, compressAudio } from './media';
 import { compressGeneric } from './generic';
-import {
+import type {
   FileCategory,
   CompressionOptions,
   CompressionResult,
+  PublicCompressionResult,
 } from './types';
 
-// Singleton di globalThis agar state bertahan antar request dan antar bundle Next.js
 declare global {
   // eslint-disable-next-line no-var
   var __compressedResultsInstance: Map<string, CompressionResult> | undefined;
@@ -26,7 +27,47 @@ function getCompressedMap(): Map<string, CompressionResult> {
   return global.__compressedResultsInstance;
 }
 
-// Deteksi kategori file berdasarkan nama atau tipe MIME
+const MIME_BY_EXT: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  tiff: 'image/tiff',
+  tif: 'image/tiff',
+  pdf: 'application/pdf',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mkv: 'video/x-matroska',
+  mov: 'video/quicktime',
+  avi: 'video/x-msvideo',
+  flv: 'video/x-flv',
+  wmv: 'video/x-ms-wmv',
+  m4v: 'video/x-m4v',
+  '3gp': 'video/3gpp',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  opus: 'audio/opus',
+  aac: 'audio/aac',
+  wma: 'audio/x-ms-wma',
+  txt: 'text/plain',
+  zip: 'application/zip',
+  gz: 'application/gzip',
+};
+
+export function toPublicCompressionResult(result: CompressionResult): PublicCompressionResult {
+  const { filePath: _filePath, ownerSessionId: _ownerSessionId, ...publicRes } = result;
+  return {
+    ...publicRes,
+    shareToken: createShareToken('compress', result.id),
+  };
+}
+
 export function detectFileCategory(filename: string, mimeType?: string): FileCategory {
   const ext = path.extname(filename).toLowerCase();
 
@@ -52,11 +93,11 @@ export function detectFileCategory(filename: string, mimeType?: string): FileCat
   return 'generic';
 }
 
-// Eksekusi kompresi file
 export async function executeCompression(
   originalFilename: string,
-  inputData: { buffer?: Buffer; localFilePath?: string },
-  options: CompressionOptions
+  inputData: { buffer?: Buffer; localFilePath?: string; cleanupLocalSource?: boolean },
+  options: CompressionOptions,
+  ownerSessionId?: string
 ): Promise<CompressionResult> {
   const startTime = Date.now();
   const config = getConfig();
@@ -86,190 +127,163 @@ export async function executeCompression(
     throw new Error('Data input file tidak ditemukan atau kosong.');
   }
 
-  // Route ke kompresor yang sesuai
-  if (category === 'image') {
-    const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
-    const res = await compressImage(buf, safeOriginalName, options.image || { level: 'medium' });
-    finalBuffer = res.buffer;
-    const ext = path.extname(res.outputFilename);
-    finalFilename = `${baseName} [${id}]${ext}`;
-    finalMimeType = res.mimeType;
-  } else if (category === 'pdf') {
-    const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
-    const res = await compressPdf(buf, safeOriginalName, options.pdf || { level: 'medium' });
-    finalBuffer = res.buffer;
-    finalFilename = `${baseName} [${id}].pdf`;
-    finalMimeType = res.mimeType;
-  } else if (category === 'video') {
-    let sourcePath = inputData.localFilePath;
-    let tempSourceCreated = false;
+  let tempSourcePath: string | undefined;
+  let shouldCleanupTempSource = false;
 
-    if (!sourcePath) {
-      sourcePath = path.join(compressedDir, `temp_${id}_${safeOriginalName}`);
-      fs.writeFileSync(sourcePath, inputData.buffer!);
-      tempSourceCreated = true;
-    }
+  try {
+    if (category === 'image') {
+      const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
+      const res = await compressImage(buf, safeOriginalName, options.image || { level: 'medium' });
+      finalBuffer = res.buffer;
+      const ext = path.extname(res.outputFilename);
+      finalFilename = `${baseName} [${id}]${ext}`;
+      finalMimeType = res.mimeType;
+    } else if (category === 'pdf') {
+      const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
+      const res = await compressPdf(buf, safeOriginalName, options.pdf || { level: 'medium' });
+      finalBuffer = res.buffer;
+      finalFilename = `${baseName} [${id}].pdf`;
+      finalMimeType = res.mimeType;
+    } else if (category === 'video') {
+      tempSourcePath = inputData.localFilePath;
+      if (!tempSourcePath) {
+        tempSourcePath = path.join(compressedDir, `temp_${id}_${safeOriginalName}`);
+        fs.writeFileSync(tempSourcePath, inputData.buffer!);
+        shouldCleanupTempSource = true;
+      }
 
-    try {
-      const res = await compressVideo(sourcePath, compressedDir, options.video || { level: 'medium' }, id);
+      // Teruskan baseName asli agar hasil kompresi tidak diawali 'temp_cmp_...'
+      const res = await compressVideo(
+        tempSourcePath,
+        compressedDir,
+        options.video || { level: 'medium' },
+        id,
+        baseName
+      );
       finalPath = res.outputPath;
       finalFilename = path.basename(finalPath);
       finalMimeType = res.mimeType;
-    } finally {
-      if (tempSourceCreated && fs.existsSync(sourcePath)) {
-        try {
-          fs.unlinkSync(sourcePath);
-        } catch {}
+    } else if (category === 'audio') {
+      tempSourcePath = inputData.localFilePath;
+      if (!tempSourcePath) {
+        tempSourcePath = path.join(compressedDir, `temp_${id}_${safeOriginalName}`);
+        fs.writeFileSync(tempSourcePath, inputData.buffer!);
+        shouldCleanupTempSource = true;
       }
-    }
-  } else if (category === 'audio') {
-    let sourcePath = inputData.localFilePath;
-    let tempSourceCreated = false;
 
-    if (!sourcePath) {
-      sourcePath = path.join(compressedDir, `temp_${id}_${safeOriginalName}`);
-      fs.writeFileSync(sourcePath, inputData.buffer!);
-      tempSourceCreated = true;
-    }
-
-    try {
-      const res = await compressAudio(sourcePath, compressedDir, options.audio || { bitrate: '128k' }, id);
+      const res = await compressAudio(
+        tempSourcePath,
+        compressedDir,
+        options.audio || { bitrate: '128k' },
+        id,
+        baseName
+      );
       finalPath = res.outputPath;
       finalFilename = path.basename(finalPath);
       finalMimeType = res.mimeType;
-    } finally {
-      if (tempSourceCreated && fs.existsSync(sourcePath)) {
-        try {
-          fs.unlinkSync(sourcePath);
-        } catch {}
+    } else {
+      const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
+      const res = compressGeneric(buf, safeOriginalName, options.generic);
+      finalBuffer = res.buffer;
+      finalFilename = `${safeOriginalName} [${id}].gz`;
+      finalMimeType = res.mimeType;
+    }
+
+    if (finalBuffer) {
+      finalPath = path.join(compressedDir, finalFilename);
+      fs.writeFileSync(finalPath, finalBuffer);
+    }
+
+    let finalStats = fs.statSync(finalPath);
+    let compressedSize = finalStats.size;
+
+    // Jangan pernah mengembalikan file yang lebih besar dari aslinya
+    let originalKept = false;
+    if (compressedSize >= originalSize && originalSize > 0) {
+      const originalExt = path.extname(safeOriginalName).toLowerCase();
+      const keptFilename = `${baseName} [${id}]${originalExt}`;
+      const keptPath = path.join(compressedDir, keptFilename);
+      try {
+        if (inputData.buffer) {
+          fs.writeFileSync(keptPath, inputData.buffer);
+        } else if (inputData.localFilePath && fs.existsSync(inputData.localFilePath)) {
+          fs.copyFileSync(inputData.localFilePath, keptPath);
+        }
+        if (fs.existsSync(keptPath) && path.resolve(keptPath) !== path.resolve(finalPath)) {
+          try {
+            fs.unlinkSync(finalPath);
+          } catch {}
+        }
+        finalPath = keptPath;
+        finalFilename = keptFilename;
+        finalMimeType = MIME_BY_EXT[originalExt.replace('.', '')] || 'application/octet-stream';
+        finalStats = fs.statSync(finalPath);
+        compressedSize = finalStats.size;
+        originalKept = true;
+      } catch {
+        finalStats = fs.statSync(finalPath);
+        compressedSize = finalStats.size;
       }
     }
-  } else {
-    const buf = inputData.buffer || fs.readFileSync(inputData.localFilePath!);
-    const res = compressGeneric(buf, safeOriginalName, options.generic);
-    finalBuffer = res.buffer;
-    finalFilename = `${safeOriginalName} [${id}].gz`;
-    finalMimeType = res.mimeType;
-  }
 
-  // Jika berupa buffer, tulis ke direktori compressed
-  if (finalBuffer) {
-    finalPath = path.join(compressedDir, finalFilename);
-    fs.writeFileSync(finalPath, finalBuffer);
-  }
+    const savedBytes = Math.max(0, originalSize - compressedSize);
+    const savedPercent =
+      originalSize > 0 ? Math.max(0, Number(((savedBytes / originalSize) * 100).toFixed(1))) : 0;
 
-  let finalStats = fs.statSync(finalPath);
-  let compressedSize = finalStats.size;
+    const userFacingName = finalFilename.replace(/\s*\[cmp_[^\]]+\]/g, '');
 
-  // P1: jangan pernah mengembalikan file yang LEBIH BESAR dari aslinya
-  // dengan label "terkompresi". Kalau kompresi gagal mengecilkan, kembalikan
-  // file asli (dengan nama & ekstensi aslinya) dan tandai originalKept.
-  // Sebelumnya savedPercent hanya di-clamp ke 0, tapi file yang membesar
-  // tetap dikembalikan.
-  let originalKept = false;
-  if (compressedSize >= originalSize && originalSize > 0) {
-    const originalExt = path.extname(safeOriginalName).toLowerCase();
-    const keptFilename = `${baseName} [${id}]${originalExt}`;
-    const keptPath = path.join(compressedDir, keptFilename);
-    const mimeByExt: Record<string, string> = {
-      '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
-      '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif',
-      '.bmp': 'image/bmp', '.tiff': 'image/tiff', '.tif': 'image/tiff',
-      '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.webm': 'video/webm',
-      '.mkv': 'video/x-matroska', '.mov': 'video/quicktime',
-      '.avi': 'video/x-msvideo', '.flv': 'video/x-flv', '.wmv': 'video/x-ms-wmv',
-      '.m4v': 'video/x-m4v', '.3gp': 'video/3gpp',
-      '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac',
-      '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/opus',
-      '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma',
-      '.txt': 'text/plain', '.zip': 'application/zip',
+    const result: CompressionResult = {
+      id,
+      ownerSessionId,
+      originalName: safeOriginalName,
+      compressedName: userFacingName,
+      fileCategory: category,
+      originalSize,
+      originalSizeFormatted: formatBytes(originalSize),
+      compressedSize,
+      compressedSizeFormatted: formatBytes(compressedSize),
+      savedBytes,
+      savedPercent,
+      filePath: finalPath,
+      mimeType: finalMimeType,
+      processingTimeMs: Date.now() - startTime,
+      createdAt: Date.now(),
+      originalKept,
     };
-    try {
-      if (inputData.buffer) {
-        fs.writeFileSync(keptPath, inputData.buffer);
-      } else if (inputData.localFilePath && fs.existsSync(inputData.localFilePath)) {
-        fs.copyFileSync(inputData.localFilePath, keptPath);
-      }
-      if (fs.existsSync(keptPath) && path.resolve(keptPath) !== path.resolve(finalPath)) {
-        try { fs.unlinkSync(finalPath); } catch {}
-      }
-      finalPath = keptPath;
-      finalFilename = keptFilename;
-      // Fallback octet-stream, BUKAN mime hasil kompresi lama: file yang
-      // dikembalikan adalah file asli, jadi mis. .bin tidak boleh
-      // dilabeli application/gzip hanya karena tadinya dikompresi generic.
-      finalMimeType = mimeByExt[originalExt] || 'application/octet-stream';
-      finalStats = fs.statSync(finalPath);
-      compressedSize = finalStats.size;
-      originalKept = true;
-    } catch {
-      // Kalau penggantian gagal, biarkan hasil kompresi apa adanya;
-      // savedPercent di bawah tetap di-clamp ke 0 seperti sebelumnya.
-      finalStats = fs.statSync(finalPath);
-      compressedSize = finalStats.size;
+
+    const map = getCompressedMap();
+    map.set(id, result);
+    return result;
+  } finally {
+    if (shouldCleanupTempSource && tempSourcePath && fs.existsSync(tempSourcePath)) {
+      try {
+        fs.unlinkSync(tempSourcePath);
+      } catch {}
+    }
+    if (inputData.cleanupLocalSource && inputData.localFilePath && fs.existsSync(inputData.localFilePath)) {
+      try {
+        fs.unlinkSync(inputData.localFilePath);
+      } catch {}
     }
   }
-
-  const savedBytes = Math.max(0, originalSize - compressedSize);
-  const savedPercent = originalSize > 0
-    ? Math.max(0, Number(((savedBytes / originalSize) * 100).toFixed(1)))
-    : 0;
-
-  const userFacingName = finalFilename.replace(/\s*\[cmp_[^\]]+\]/g, '');
-
-  const result: CompressionResult = {
-    id,
-    originalName: safeOriginalName,
-    compressedName: userFacingName,
-    fileCategory: category,
-    originalSize,
-    originalSizeFormatted: formatBytes(originalSize),
-    compressedSize,
-    compressedSizeFormatted: formatBytes(compressedSize),
-    savedBytes,
-    savedPercent,
-    filePath: finalPath,
-    mimeType: finalMimeType,
-    processingTimeMs: Date.now() - startTime,
-    originalKept,
-  };
-
-  const map = getCompressedMap();
-  map.set(id, result);
-  return result;
 }
 
-// Ambil hasil kompresi berdasarkan ID dengan verifikasi keamanan & fallback disk
 export function getCompressionResult(id: string): CompressionResult | undefined {
   const map = getCompressedMap();
   let result = map.get(id);
   const config = getConfig();
   const compressedDir = path.join(config.downloadDir, 'compressed');
 
-  // Fallback scan disk jika state hilang antar worker Next.js
-  if (!result && fs.existsSync(compressedDir)) {
+  // Fallback scan disk jika state memori hilang antar worker Next.js
+  if (!result && /^cmp_[A-Za-z0-9_]+$/.test(id) && fs.existsSync(compressedDir)) {
     try {
       const files = fs.readdirSync(compressedDir);
       for (const file of files) {
-        if (file.includes(id)) {
+        if (file.includes(`[${id}]`)) {
           const fullPath = path.join(compressedDir, file);
           const stats = fs.statSync(fullPath);
           const ext = path.extname(file).replace('.', '').toLowerCase();
           const cleanName = file.replace(/\s*\[cmp_[^\]]+\]/g, '');
-
-          const mimeTypes: Record<string, string> = {
-            pdf: 'application/pdf',
-            png: 'image/png',
-            jpg: 'image/jpeg',
-            jpeg: 'image/jpeg',
-            webp: 'image/webp',
-            mp4: 'video/mp4',
-            webm: 'video/webm',
-            mp3: 'audio/mpeg',
-            wav: 'audio/wav',
-            m4a: 'audio/mp4',
-            gz: 'application/gzip',
-          };
 
           result = {
             id,
@@ -283,8 +297,9 @@ export function getCompressionResult(id: string): CompressionResult | undefined 
             savedBytes: 0,
             savedPercent: 0,
             filePath: fullPath,
-            mimeType: mimeTypes[ext] || 'application/octet-stream',
+            mimeType: MIME_BY_EXT[ext] || 'application/octet-stream',
             processingTimeMs: 0,
+            createdAt: stats.mtimeMs,
           };
           map.set(id, result);
           break;
@@ -298,4 +313,45 @@ export function getCompressionResult(id: string): CompressionResult | undefined 
   if (!fs.existsSync(result.filePath)) return undefined;
 
   return result;
+}
+
+export function cleanSessionCompressedFiles(sessionId: string): {
+  deletedFiles: number;
+  deletedBytes: number;
+} {
+  const map = getCompressedMap();
+  let deletedFiles = 0;
+  let deletedBytes = 0;
+
+  for (const [id, result] of map.entries()) {
+    if (result.ownerSessionId !== sessionId) continue;
+    try {
+      if (result.filePath && fs.existsSync(result.filePath)) {
+        const stats = fs.statSync(result.filePath);
+        fs.unlinkSync(result.filePath);
+        deletedFiles++;
+        deletedBytes += stats.size;
+      }
+      map.delete(id);
+    } catch {}
+  }
+
+  return { deletedFiles, deletedBytes };
+}
+
+export function pruneCompressedResults(maxAgeMs: number = 24 * 60 * 60 * 1000): number {
+  const map = getCompressedMap();
+  const now = Date.now();
+  let pruned = 0;
+
+  for (const [id, result] of map.entries()) {
+    const exists = result.filePath ? fs.existsSync(result.filePath) : false;
+    const age = now - (result.createdAt || 0);
+    if (!exists && age > maxAgeMs) {
+      map.delete(id);
+      pruned++;
+    }
+  }
+
+  return pruned;
 }

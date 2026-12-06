@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCleanupService } from '@/lib/cleanup-service';
 import { getOrCreateSessionId, setPrivateSessionCookie } from '@/lib/private-history';
+import { isAdminRequest } from '@/lib/admin-access';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   const cleanup = getCleanupService();
   const { sessionId, isNew } = getOrCreateSessionId(req);
+  const canManageRetention = isAdminRequest(req);
   const response = NextResponse.json(
     {
       success: true,
-      data: cleanup.getStatus(),
+      data: {
+        ...cleanup.getStatus(),
+        canManageRetention,
+      },
     },
     {
       headers: {
@@ -30,9 +35,24 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const { action, retentionMinutes } = body;
     const cleanup = getCleanupService();
+    const canManageRetention = isAdminRequest(req);
 
     if (action === 'update_retention') {
-      if (typeof retentionMinutes !== 'number' || !Number.isFinite(retentionMinutes) || retentionMinutes < 0) {
+      if (!canManageRetention) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Pengaturan retensi global hanya dapat diubah dari perangkat lokal pemilik server.',
+          },
+          { status: 403 }
+        );
+      }
+
+      if (
+        typeof retentionMinutes !== 'number' ||
+        !Number.isFinite(retentionMinutes) ||
+        retentionMinutes < 0
+      ) {
         return NextResponse.json(
           { success: false, error: 'Nilai durasi retensi harus berupa angka positif (menit).' },
           { status: 400 }
@@ -46,7 +66,10 @@ export async function POST(req: NextRequest) {
           retentionMinutes > 0
             ? `Pembersihan otomatis diatur setiap ${retentionMinutes} menit.`
             : 'Pembersihan otomatis dinonaktifkan.',
-        data: cleanup.getStatus(),
+        data: {
+          ...cleanup.getStatus(),
+          canManageRetention,
+        },
       });
       if (isNew) setPrivateSessionCookie(response, sessionId, req.nextUrl.protocol === 'https:');
       return response;
@@ -59,6 +82,7 @@ export async function POST(req: NextRequest) {
         message: result.message,
         data: {
           ...cleanup.getStatus(),
+          canManageRetention,
           lastDeletedFiles: result.deletedFiles,
           lastDeletedBytes: result.deletedBytes,
         },

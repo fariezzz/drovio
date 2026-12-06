@@ -23,7 +23,7 @@ import {
 import {
   FileCategory,
   CompressionLevel,
-  CompressionResult,
+  PublicCompressionResult,
 } from '@/lib/compressor/types';
 
 interface AvailableDownloadFile {
@@ -34,7 +34,15 @@ interface AvailableDownloadFile {
   mtime: number;
 }
 
-export default function FileCompressorSection() {
+interface FileCompressorSectionProps {
+  initialLocalFilename?: string | null;
+  onConsumeInitialFile?: () => void;
+}
+
+export default function FileCompressorSection({
+  initialLocalFilename,
+  onConsumeInitialFile,
+}: FileCompressorSectionProps = {}) {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedLocalFilename, setSelectedLocalFilename] = useState<string | null>(null);
   const [fileCategory, setFileCategory] = useState<FileCategory>('generic');
@@ -51,12 +59,13 @@ export default function FileCompressorSection() {
   // Status proses & hasil
   const [isCompressing, setIsCompressing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [result, setResult] = useState<CompressionResult | null>(null);
+  const [result, setResult] = useState<PublicCompressionResult | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
 
   const handleShareCompressed = async () => {
     if (typeof window === 'undefined' || !result) return;
-    const downloadUrl = `${window.location.origin}/api/compress/${result.id}/file`;
+    const shareQuery = result.shareToken ? `?share=${encodeURIComponent(result.shareToken)}` : '';
+    const downloadUrl = `${window.location.origin}/api/compress/${result.id}/file${shareQuery}`;
 
     if (navigator.share) {
       try {
@@ -99,14 +108,28 @@ export default function FileCompressorSection() {
     fetchAvailableDownloads();
   }, [fetchAvailableDownloads]);
 
-  const detectCategoryFromName = (filename: string): FileCategory => {
+  const detectCategoryFromName = useCallback((filename: string): FileCategory => {
     const ext = filename.toLowerCase().split('.').pop() || '';
-    if (['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'tiff', 'bmp'].includes(ext)) return 'image';
+    if (['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'tiff', 'tif', 'bmp'].includes(ext)) return 'image';
     if (ext === 'pdf') return 'pdf';
-    if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'wmv'].includes(ext)) return 'video';
-    if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) return 'audio';
+    if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'wmv', 'm4v', '3gp'].includes(ext)) return 'video';
+    if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'wma', 'opus'].includes(ext)) return 'audio';
     return 'generic';
-  };
+  }, []);
+
+  // Terima berkas pra-pilih dari tombol "Kompres" di Riwayat Unduhan
+  useEffect(() => {
+    if (!initialLocalFilename) return;
+    const matched = availableDownloads.find((item) => item.filename === initialLocalFilename);
+    setSelectedLocalFilename(initialLocalFilename);
+    setSelectedFile(null);
+    setFileCategory(matched ? matched.category : detectCategoryFromName(initialLocalFilename));
+    setFileSizeFormatted(matched ? matched.sizeFormatted : 'Berkas unduhan lokal');
+    setShowDownloadsPicker(false);
+    setResult(null);
+    setErrorMessage(null);
+    onConsumeInitialFile?.();
+  }, [initialLocalFilename, availableDownloads, detectCategoryFromName, onConsumeInitialFile]);
 
   const formatBytes = (bytes: number): string => {
     if (bytes <= 0) return '0 B';

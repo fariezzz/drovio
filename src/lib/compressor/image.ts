@@ -1,56 +1,21 @@
 import sharp from 'sharp';
 import path from 'path';
-import { ImageCompressionOptions } from './types';
+import type { ImageCompressionOptions } from './types';
 
 export async function compressImage(
   inputBuffer: Buffer,
   filename: string,
   options: ImageCompressionOptions
 ): Promise<{ buffer: Buffer; outputFilename: string; mimeType: string }> {
-  let pipeline = sharp(inputBuffer);
-  const metadata = await pipeline.metadata();
+  const metadata = await sharp(inputBuffer).metadata();
 
-  // 1. Ubah ukuran (resize) jika diminta persentase
-  if (options.resizePercent && options.resizePercent < 100 && metadata.width && metadata.height) {
-    const scale = options.resizePercent / 100;
-    const newWidth = Math.round(metadata.width * scale);
-    const newHeight = Math.round(metadata.height * scale);
-    pipeline = pipeline.resize(newWidth, newHeight, {
-      fit: 'inside',
-      withoutEnlargement: true,
-    });
-  }
-
-  // 2. Strip EXIF & metadata jika diminta (default true untuk efisiensi ukuran)
-  if (options.stripMetadata !== false) {
-    // Sharp secara default tidak menyertakan EXIF kecuali withMetadata() dipanggil
-  } else {
-    pipeline = pipeline.withMetadata();
-  }
-
-  // 3. Tentukan kualitas berdasarkan level kompresi
-  const qualityMap = {
-    low: { jpeg: 82, webp: 80, pngQuality: 85, avif: 70 },
-    medium: { jpeg: 65, webp: 60, pngQuality: 70, avif: 55 },
-    high: { jpeg: 45, webp: 40, pngQuality: 50, avif: 40 },
-  };
-
-  const currentQuality = qualityMap[options.level || 'medium'];
-
-  // 4. Tentukan format output
   const originalExt = path.extname(filename).toLowerCase().replace('.', '');
-  const targetFormat = options.format && options.format !== 'original'
-    ? options.format
-    : originalExt;
+  const targetFormat =
+    options.format && options.format !== 'original' ? options.format : originalExt;
 
   const baseName = path.basename(filename, path.extname(filename));
 
-  // P2: format 'original' sebelumnya jatuh ke default JPEG untuk SEMUA
-  // format yang tidak dikenali switch (gif/avif/bmp/tiff) — GIF animasi
-  // diam-diam jadi JPEG statis, transparansi hilang. Sekarang tiap format
-  // ditangani eksplisit; GIF animasi dikembalikan apa adanya (Sharp tidak
-  // bisa mempertahankan animasi) sehingga pengecekan P1 di service akan
-  // mengembalikannya sebagai file asli, bukan JPEG rusak.
+  // GIF animasi dikembalikan apa adanya agar frame animasi tidak rusak
   if (targetFormat === 'gif' && (metadata.pages || 1) > 1) {
     return {
       buffer: inputBuffer,
@@ -58,6 +23,41 @@ export async function compressImage(
       mimeType: 'image/gif',
     };
   }
+
+  // Terapkan auto-orientasi EXIF (.rotate()) sebelum resize atau pembersihan EXIF
+  // agar foto potret dari kamera HP (iPhone/Android) tidak keluar miring 90 derajat.
+  let pipeline = sharp(inputBuffer).rotate();
+
+  // Hitung dimensi pasca-rotasi EXIF (orientasi 5..8 menukar lebar dan tinggi)
+  const isSwapped =
+    typeof metadata.orientation === 'number' &&
+    metadata.orientation >= 5 &&
+    metadata.orientation <= 8;
+  const orientedWidth = isSwapped ? metadata.height : metadata.width;
+  const orientedHeight = isSwapped ? metadata.width : metadata.height;
+
+  if (options.resizePercent && options.resizePercent < 100 && orientedWidth && orientedHeight) {
+    const scale = options.resizePercent / 100;
+    const newWidth = Math.max(1, Math.round(orientedWidth * scale));
+    const newHeight = Math.max(1, Math.round(orientedHeight * scale));
+    pipeline = pipeline.resize(newWidth, newHeight, {
+      fit: 'inside',
+      withoutEnlargement: true,
+    });
+  }
+
+  // Jika pengguna memilih mempertahankan metadata, sertakan kembali (orientation otomatis dinormalkan)
+  if (options.stripMetadata === false) {
+    pipeline = pipeline.withMetadata();
+  }
+
+  const qualityMap = {
+    low: { jpeg: 82, webp: 80, pngQuality: 85, avif: 70 },
+    medium: { jpeg: 65, webp: 60, pngQuality: 70, avif: 55 },
+    high: { jpeg: 45, webp: 40, pngQuality: 50, avif: 40 },
+  };
+
+  const currentQuality = qualityMap[options.level || 'medium'];
 
   switch (targetFormat) {
     case 'webp':
@@ -116,8 +116,6 @@ export async function compressImage(
       };
 
     case 'bmp':
-      // Sharp tidak punya encoder BMP; kembalikan asli daripada
-      // diam-diam mengubahnya jadi JPEG (P1 akan menandainya originalKept).
       return {
         buffer: inputBuffer,
         outputFilename: `${baseName}-terkompresi.bmp`,
@@ -127,8 +125,8 @@ export async function compressImage(
     case 'jpeg':
     case 'jpg':
     default:
-      // Default ke JPEG dengan mozjpeg untuk kompresi paling optimal
-      pipeline = pipeline.jpeg({
+      // Flatten transparansi (PNG/WebP ber-alpha) ke latar putih bersih sebelum encoding JPEG
+      pipeline = pipeline.flatten({ background: '#ffffff' }).jpeg({
         quality: currentQuality.jpeg,
         mozjpeg: true,
         chromaSubsampling: '4:2:0',

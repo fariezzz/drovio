@@ -1,7 +1,7 @@
 import { PDFDocument, PDFName, PDFNumber } from 'pdf-lib';
 import path from 'path';
 import sharp from 'sharp';
-import { PdfCompressionOptions } from './types';
+import type { PdfCompressionOptions } from './types';
 
 export async function compressPdf(
   inputBuffer: Buffer,

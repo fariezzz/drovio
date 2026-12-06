@@ -1,6 +1,6 @@
 import path from 'path';
 import fs from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 export interface AppConfig {
   ytdlpPath: string;
@@ -21,6 +21,16 @@ export interface AppConfig {
   autoCleanupMinutes: number;
   port: number;
   host: string;
+  adminSecret: string;
+  shareSecret: string;
+}
+
+// Parse integer non-negatif dari variabel lingkungan tanpa terjebak nilai falsy '0'.
+export function parseEnvInt(raw: string | undefined, fallback: number, min = 0): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.max(min, parsed);
 }
 
 // Cache hasil pencarian binary agar tidak berulang kali memindai disk
@@ -106,8 +116,11 @@ export function findExecutable(binaryName: string, envPath?: string): string {
 
   // 3. Cek via `where` di Windows atau `which` di Unix
   try {
-    const checkCmd = isWindows ? `where ${binaryName}` : `which ${binaryName}`;
-    const result = execSync(checkCmd, { stdio: ['pipe', 'pipe', 'ignore'], encoding: 'utf-8' });
+    const checkBin = isWindows ? 'where' : 'which';
+    const result = execFileSync(checkBin, [binaryName], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      encoding: 'utf-8',
+    });
     const firstLine = result.split(/\r?\n/)[0]?.trim();
     if (firstLine && fs.existsSync(firstLine)) {
       binaryPathCache.set(cacheKey, firstLine);
@@ -158,11 +171,13 @@ export function getConfig(): AppConfig {
       process.env.YTDLP_NO_CHECK_CERTIFICATES === '1',
     ffmpegPath: ffmpeg,
     downloadDir: resolvedDownloadDir,
-    maxConcurrentDownloads: Math.max(1, parseInt(process.env.MAX_CONCURRENT_DOWNLOADS || '1', 10) || 1),
-    maxDurationMinutes: Math.max(0, parseInt(process.env.MAX_DURATION_MINUTES || '180', 10) || 180),
-    autoCleanupMinutes: Math.max(0, parseInt(process.env.AUTO_CLEANUP_MINUTES || '60', 10) || 60),
-    port: parseInt(process.env.PORT || '48888', 10) || 48888,
+    maxConcurrentDownloads: parseEnvInt(process.env.MAX_CONCURRENT_DOWNLOADS, 1, 1),
+    maxDurationMinutes: parseEnvInt(process.env.MAX_DURATION_MINUTES, 180, 0),
+    autoCleanupMinutes: parseEnvInt(process.env.AUTO_CLEANUP_MINUTES, 60, 0),
+    port: parseEnvInt(process.env.PORT, 48888, 1),
     host: process.env.HOST || '0.0.0.0',
+    adminSecret: (process.env.ADMIN_SECRET || '').trim(),
+    shareSecret: (process.env.SHARE_SECRET || '').trim(),
   };
 
   return cachedConfigInstance;

@@ -1,10 +1,68 @@
-import { spawn, execSync } from 'child_process';
+import { spawn, execFile } from 'child_process';
+import { promisify } from 'node:util';
 import fs from 'fs';
 import { getConfig } from './config';
 import { validateAndSanitizeUrl, detectPlatform, checkHostResolvesPublic } from './security';
-import { MediaPreview, QualityOption, SystemHealth } from './types';
+import type { MediaPreview, PlatformType, QualityOption, SystemHealth } from './types';
 import { getYoutubeCookiesArgs } from './youtube-cookies';
 import { getPotArgs } from './pot-provider';
+
+const execFileAsync = promisify(execFile);
+
+// Header khusus platform untuk menghindari blokir CDN HTTP 403 secara konsisten
+// di seluruh jalur (preview metadata, stream pratinjau trimmer, maupun unduhan utama).
+export function getPlatformHeadersArgs(url: string, platform?: PlatformType): string[] {
+  const args: string[] = [];
+  if (platform === 'tiktok' || url.includes('tiktok.com')) {
+    args.push('--add-header', 'Referer:https://www.tiktok.com/');
+    args.push(
+      '--add-header',
+      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    );
+  } else if (platform === 'instagram' || url.includes('instagram.com')) {
+    args.push('--add-header', 'Referer:https://www.instagram.com/');
+  } else if (
+    platform === 'twitter' ||
+    url.includes('twitter.com') ||
+    url.includes('x.com')
+  ) {
+    args.push('--add-header', 'Referer:https://twitter.com/');
+  }
+  return args;
+}
+
+// Cek apakah dimensi video (lanskap, potret 9:16, ultrawide, maupun persegi)
+// berada di dalam batas resolusi target berdasarkan sisi pendek (min(width, height)).
+export function fitsResolutionCap(
+  width: number | undefined,
+  height: number | undefined,
+  targetShortSide: number,
+  allowUnknown = false
+): boolean {
+  const w = typeof width === 'number' && width > 0 ? width : 0;
+  const h = typeof height === 'number' && height > 0 ? height : 0;
+  if (w === 0 && h === 0) return allowUnknown;
+  if (w === 0) return h <= targetShortSide;
+  if (h === 0) return w <= targetShortSide;
+  return Math.min(w, h) <= targetShortSide;
+}
+
+// Bangun selector format yt-dlp yang mendukung video lanskap maupun potret (Shorts/Reels/TikTok)
+// sekaligus membatasi video 4K ke 1080p pada pilihan 'best' dan tetap mengizinkan direct .mp4
+// yang tidak memiliki metadata dimensi (height=None).
+export function buildVideoFormatSelector(qualityId: string): string {
+  if (qualityId === '1080p') {
+    return 'bv*[aspect_ratio<1][width<=1080]+ba/bv*[height<=1080]+ba/b[aspect_ratio<1][width<=1080]/b[height<=1080]';
+  }
+  if (qualityId === '720p') {
+    return 'bv*[aspect_ratio<1][width<=720]+ba/bv*[height<=720]+ba/b[aspect_ratio<1][width<=720]/b[height<=720]';
+  }
+  if (qualityId === '480p') {
+    return 'bv*[aspect_ratio<1][width<=480]+ba/bv*[height<=480]+ba/b[aspect_ratio<1][width<=480]/b[height<=480]';
+  }
+  // Default 'best' (Otomatis maks 1080p, sadar orientasi potret, plus fallback <=?1080 untuk direct MP4 tanpa dimensi)
+  return 'bv*[aspect_ratio<1][width<=1080]+ba/bv*[height<=1080]+ba/b[aspect_ratio<1][width<=1080]/b[height<=1080]/bv*[height<=?1080]+ba/b[height<=?1080]';
+}
 
 // Format detik menjadi jam:menit:detik atau menit:detik
 export function formatDuration(seconds?: number): string {
@@ -28,7 +86,7 @@ export function formatBytes(bytes?: number): string {
     return '0 B';
   }
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
   return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }
 
@@ -51,6 +109,9 @@ export function translateErrorMessage(rawError: string): string {
   if (lower.includes('requested format is not available') || lower.includes('format is not available')) {
     return 'Tidak ada format video di bawah batas resolusi yang dipilih untuk media ini. Coba pilih "Kualitas Terbaik" atau resolusi yang lebih tinggi.';
   }
+  if (lower.includes('does not pass filter') && lower.includes('duration')) {
+    return 'Durasi media melampaui batas maksimal yang diizinkan oleh konfigurasi server.';
+  }
   if (lower.includes('timed out') || lower.includes('timeout')) {
     return 'Koneksi ke situs sumber melebihi batas waktu (timeout). Coba beberapa saat lagi.';
   }
@@ -65,7 +126,7 @@ export function translateErrorMessage(rawError: string): string {
   }
 
   // Jika ringkas, gunakan langsung; jika terlalu panjang bersihkan baris log teknis
-  const lines = rawError.split('\n').filter(l => l.trim().startsWith('ERROR:'));
+  const lines = rawError.split('\n').filter((l) => l.trim().startsWith('ERROR:'));
   if (lines.length > 0) {
     return lines[0].replace(/^ERROR:\s*/, '').trim();
   }
@@ -76,78 +137,107 @@ export function translateErrorMessage(rawError: string): string {
 // Cache hasil pengecekan kesehatan sistem agar tidak berulang kali memanggil process CLI
 let cachedHealthResult: { data: SystemHealth; timestamp: number } | null = null;
 
-// Dapatkan informasi kesehatan sistem dan dependensi
-export function checkSystemHealth(forceRefresh: boolean = false): SystemHealth {
+// Dapatkan informasi kesehatan sistem dan dependensi secara asinkron (non-blocking)
+export async function checkSystemHealth(
+  forceRefresh: boolean = false,
+  redactPaths: boolean = false
+): Promise<SystemHealth> {
   const now = Date.now();
+  let health: SystemHealth;
+
   if (!forceRefresh && cachedHealthResult && now - cachedHealthResult.timestamp < 120000) {
-    return cachedHealthResult.data;
+    health = cachedHealthResult.data;
+  } else {
+    const config = getConfig();
+    health = {
+      ytdlp: {
+        available: false,
+        path: config.ytdlpPath,
+      },
+      ffmpeg: {
+        available: false,
+        path: config.ffmpegPath,
+      },
+      downloadDir: {
+        path: config.downloadDir,
+        writable: false,
+      },
+      operatingSystem: process.platform === 'win32' ? 'Windows' : `${process.platform} (WSL/Linux)`,
+    };
+
+    // Jalankan cek yt-dlp dan ffmpeg secara paralel & non-blocking
+    await Promise.all([
+      (async () => {
+        try {
+          const { stdout } = await execFileAsync(config.ytdlpPath, ['--version'], {
+            encoding: 'utf-8',
+            timeout: 5000,
+          });
+          health.ytdlp.available = true;
+          health.ytdlp.version = stdout.trim();
+        } catch (err: unknown) {
+          const error = err as Error;
+          health.ytdlp.error = error.message;
+        }
+      })(),
+      (async () => {
+        try {
+          const { stdout } = await execFileAsync(config.ffmpegPath, ['-version'], {
+            encoding: 'utf-8',
+            timeout: 5000,
+          });
+          const firstLine = stdout.trim().split('\n')[0] || '';
+          health.ffmpeg.available = true;
+          health.ffmpeg.version = firstLine.replace(/^ffmpeg version\s*/i, '').trim();
+        } catch (err: unknown) {
+          const error = err as Error;
+          health.ffmpeg.error = error.message;
+        }
+      })(),
+    ]);
+
+    // Cek direktori unduhan
+    try {
+      if (!fs.existsSync(config.downloadDir)) {
+        fs.mkdirSync(config.downloadDir, { recursive: true });
+      }
+      const testFile = `${config.downloadDir}/.write-test-${Date.now()}`;
+      fs.writeFileSync(testFile, 'ok');
+      fs.unlinkSync(testFile);
+      health.downloadDir.writable = true;
+    } catch {
+      health.downloadDir.writable = false;
+    }
+
+    cachedHealthResult = { data: health, timestamp: now };
   }
 
-  const config = getConfig();
-  const health: SystemHealth = {
+  if (!redactPaths) {
+    return health;
+  }
+
+  // Untuk permintaan non-admin/publik, sembunyikan path fisik sistem host
+  return {
     ytdlp: {
-      available: false,
-      path: config.ytdlpPath,
+      available: health.ytdlp.available,
+      path: health.ytdlp.available ? 'configured' : 'missing',
+      version: health.ytdlp.version,
     },
     ffmpeg: {
-      available: false,
-      path: config.ffmpegPath,
+      available: health.ffmpeg.available,
+      path: health.ffmpeg.available ? 'configured' : 'missing',
+      version: health.ffmpeg.version,
     },
     downloadDir: {
-      path: config.downloadDir,
-      writable: false,
+      path: 'local-storage',
+      writable: health.downloadDir.writable,
     },
-    operatingSystem: process.platform === 'win32' ? 'Windows' : `${process.platform} (WSL/Linux)`,
+    operatingSystem: health.operatingSystem,
   };
-
-  // Cek yt-dlp
-  try {
-    const ytdlpVersion = execSync(`"${config.ytdlpPath}" --version`, {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'ignore'],
-      timeout: 5000,
-    }).trim();
-    health.ytdlp.available = true;
-    health.ytdlp.version = ytdlpVersion;
-  } catch (err: unknown) {
-    const error = err as Error;
-    health.ytdlp.error = error.message;
-  }
-
-  // Cek ffmpeg
-  try {
-    const ffmpegVersion = execSync(`"${config.ffmpegPath}" -version`, {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'ignore'],
-      timeout: 5000,
-    }).trim();
-    const firstLine = ffmpegVersion.split('\n')[0] || '';
-    health.ffmpeg.available = true;
-    health.ffmpeg.version = firstLine.replace(/^ffmpeg version\s*/i, '').trim();
-  } catch (err: unknown) {
-    const error = err as Error;
-    health.ffmpeg.error = error.message;
-  }
-
-  // Cek direktori unduhan
-  try {
-    if (!fs.existsSync(config.downloadDir)) {
-      fs.mkdirSync(config.downloadDir, { recursive: true });
-    }
-    const testFile = `${config.downloadDir}/.write-test-${Date.now()}`;
-    fs.writeFileSync(testFile, 'ok');
-    fs.unlinkSync(testFile);
-    health.downloadDir.writable = true;
-  } catch {
-    health.downloadDir.writable = false;
-  }
-
-  cachedHealthResult = { data: health, timestamp: now };
-  return health;
 }
 
 // Perkirakan ukuran berkas untuk setiap pilihan kualitas
-function estimateOptionSize(
+export function estimateOptionSize(
   optionId: string,
   type: 'video' | 'audio',
   info: any
@@ -156,15 +246,7 @@ function estimateOptionSize(
   const duration: number | undefined =
     typeof info?.duration === 'number' && info.duration > 0 ? info.duration : undefined;
 
-  // 1. Cari ukuran audio yang BENAR-BENAR dipakai unduhan (ba).
-  // Perbaikan estimasi 2026-11-03: daftar formats dari yt-dlp sudah
-  // terurut menurut preferensi yt-dlp (naik), jadi format TERAKHIR
-  // yang cocok adalah pilihan yt-dlp sendiri — bukan yang terbesar.
-  // Dulu kode ini mengambil audio-only dengan filesize terbesar, yang
-  // belum tentu sama dengan ba yang dipilih yt-dlp saat unduh.
-  // Terverifikasi di video everscape: ba = 251 (opus, 4,54 MB), yaitu
-  // audio-only terakhir di daftar, dan itulah yang dipilih
-  // `bv*+ba` oleh yt-dlp.
+  // 1. Cari ukuran audio yang dipakai unduhan (ba = audio-only terakhir di daftar)
   let bestAudioBytes = 0;
   const audioOnlyFormats = formats.filter(
     (f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none')
@@ -198,89 +280,46 @@ function estimateOptionSize(
     return undefined;
   }
 
-  // Jika tipe VIDEO (MP4)
-  // Perbaikan 2026-11-16: 'best' (Otomatis) dibatasi 1080p, sama
-  // seperti opsi tertinggi lain di UI. Sebelumnya best tanpa batas
-  // (null) sehingga pada video 4K estimasinya format 2160p, mis.
-  // Big Buck Bunny 4K 60fps: best ~689,17 MB lawan 1080p ~128,35 MB
-  // (5,4x), padahal angka itu jujur (yt-dlp memang mengunduh
-  // 401+251 = 722 MB). Selisih itu yang dilaporkan sebagai jomplang.
-  // Satu-satunya cara jujur menutup selisihnya adalah membatasi
-  // best ke 1080p di estimasi DAN di selector unduh (job-queue.ts),
-  // supaya estimasi dan hasil unduhan tetap sama. Video 4K kini
-  // diunduh maksimal 1080p lewat Otomatis.
+  // Jika tipe VIDEO (MP4) — batas sisi pendek selaras dengan buildVideoFormatSelector
   const targetHeights: Record<string, number> = {
     best: 1080,
     '1080p': 1080,
     '720p': 720,
     '480p': 480,
   };
-  const targetH = targetHeights[optionId];
+  const targetH = targetHeights[optionId] || 1080;
+  const allowUnknown = optionId === 'best';
 
-  // Perbaikan estimasi 2026-11-03: kandidat video harus SAMA dengan
-  // format yang dipilih yt-dlp saat unduh (selector job-queue:
-  // bv*[height<=H]+ba/b[height<=H]; best dibatasi 1080 sejak
-  // perbaikan 2026-11-16, jadi best = 1080). Dulu kode ini
-  // mengambil format PERTAMA dengan tinggi terbesar <= target, yang
-  // untuk YouTube biasanya varian m3u8 H264 (bitrate tinggi, tanpa
-  // filesize, estimasi dari vbr jadi membengkak), sementara yt-dlp
-  // saat unduh mengambil format TERAKHIR di daftar yang sudah terurut
-  // preferensi — biasanya varian dash AV1 yang jauh lebih kecil.
-  // Itulah penyebab dua gejala yang dilaporkan pengguna: (1) estimasi
-  // tidak monoton (1080p 515 KB < 720p 861 KB), dan (2) estimasi jauh
-  // di atas ukuran unduhan sebenarnya (Best 3,14 MB vs 1,81 MB,
-  // 720p 861 KB vs 349 KB pada video klip yang sama).
-  // Terverifikasi di video everscape melawan `yt-dlp -J -f`:
-  // best/1080p -> 616 (vp9 Premium) + 251, 720p -> 398 (AV1) + 251,
-  // 480p -> 397 (AV1) + 251 — ketiganya adalah video-only TERAKHIR
-  // dengan tinggi <= target di daftar formats, dan audio TERAKHIR.
   let candidateVideo: any = null;
   const videoStreams = formats.filter((f) => f.vcodec && f.vcodec !== 'none');
   const videoOnlyStreams = videoStreams.filter((f) => !f.acodec || f.acodec === 'none');
   const progressiveStreams = videoStreams.filter((f) => f.acodec && f.acodec !== 'none');
 
-  // Semua opsi kini berbatas tinggi (best = 1080, lihat di atas),
-  // jadi kandidatnya selalu video-only terakhir <= target, dengan
-  // fallback progresif terakhir <= target (selector b[height<=H]).
-  const matchingVideoOnly = videoOnlyStreams.filter((f) => (f.height || 0) <= targetH);
+  const matchingVideoOnly = videoOnlyStreams.filter((f) =>
+    fitsResolutionCap(f.width, f.height, targetH, allowUnknown)
+  );
   if (matchingVideoOnly.length > 0) {
     candidateVideo = matchingVideoOnly[matchingVideoOnly.length - 1];
   } else {
-    const matchingProgressive = progressiveStreams.filter((f) => (f.height || 0) <= targetH);
+    const matchingProgressive = progressiveStreams.filter((f) =>
+      fitsResolutionCap(f.width, f.height, targetH, allowUnknown)
+    );
     if (matchingProgressive.length > 0) {
       candidateVideo = matchingProgressive[matchingProgressive.length - 1];
     } else if (videoStreams.length > 0) {
-      // Tidak ada format <= target: unduhan akan gagal dengan jujur
-      // (batas keras P1), tapi tampilkan estimasi stream terkecil
-      // seperti dulu supaya UI tidak kosong mendadak.
-      candidateVideo = videoStreams.reduce((prev, curr) =>
-        (curr.height || 0) < (prev.height || 0) ? curr : prev
-      );
+      candidateVideo = videoStreams.reduce((prev, curr) => {
+        const prevShort = Math.min(prev.width || prev.height || 0, prev.height || prev.width || 0);
+        const currShort = Math.min(curr.width || curr.height || 0, curr.height || curr.width || 0);
+        return currShort < prevShort ? curr : prev;
+      });
     }
   }
 
-  // Perbaikan estimasi 2026-11-06: kalau kandidat di atas tidak punya
-  // ukuran file pasti (filesize/filesize_approx), jangan hitung dari
-  // vbr x durasi. vbr untuk format m3u8/HLS adalah bitrate puncak,
-  // bukan rata-rata, dan terbukti membengkak sekitar 2x: di everscape,
-  // kandidat 1080p adalah 616 (vp9 Premium, vbr 4849 kbps, tanpa
-  // filesize), estimasi vbr-nya 171.833.384 byte, sementara unduhan
-  // 616+251 yang sebenarnya diukur langsung adalah 86.488.891 byte
-  // (video 78,09 MiB + audio 4,33 MiB), jadi estimasi vbr hampir
-  // 2x ukuran aslinya. Sebagai gantinya, pakai format TERAKHIR dengan
-  // ukuran file pasti pada tinggi yang sama (atau <= target), supaya
-  // estimasi berasal dari ukuran yang terukur, bukan tebakan bitrate
-  // puncak. Di everscape itu 399 (AV1 1080p, 29.235.076 byte), jadi
-  // estimasi 1080p menjadi ~32,21 MB, bukan ~163,87 MB. Catatan jujur:
-  // angka baru ini adalah ukuran stream 1080p normal yang terukur,
-  // bukan ukuran stream Premium yang diunduh yt-dlp; unduhan Premium
-  // yang sebenarnya bisa lebih besar dari estimasi ini (di everscape
-  // 86,49 MB vs estimasi 33,77 MB). Estimasi ini dipilih karena lebih
-  // bisa dibandingkan antar kualitas daripada tebakan bitrate puncak,
-  // sesuai permintaan pengguna. Kalau tidak ada format berukuran pasti
-  // sama sekali, tetap pakai jalur vbr di bawah sebagai jalan terakhir.
+  // Utamakan stream berukuran pasti (filesize/filesize_approx) dibanding perkiraan vbr puncak HLS
   if (candidateVideo && !(candidateVideo.filesize || candidateVideo.filesize_approx)) {
-    const pool = videoOnlyStreams.filter((f) => (f.height || 0) <= targetH);
+    const pool = videoOnlyStreams.filter((f) =>
+      fitsResolutionCap(f.width, f.height, targetH, allowUnknown)
+    );
     const exactPool = pool.filter((f) => f.filesize || f.filesize_approx);
     if (exactPool.length > 0) {
       candidateVideo = exactPool[exactPool.length - 1];
@@ -309,18 +348,11 @@ function estimateOptionSize(
     if (optionId === 'best' || optionId === '1080p') {
       return formatBytes(singleFileSize);
     }
-    // P3: HAPUS pengali mentah 0,65x (720p) dan 0,35x (480p) dari sebelumnya.
-    // Angka itu tebakan yang disajikan seolah hasil ukur. Untuk 720p/480p
-    // pada file tunggal, biarkan jatuh ke estimasi berbasis durasi di
-    // bawah (tetap diberi tanda ~), bukan pengali file asli.
   }
 
   // Estimasi durasi standar jika bitrate stream spesifik tidak ada
   if (duration) {
     const defaultBitrateMap: Record<string, number> = {
-      // best = 1080 sejak perbaikan 2026-11-16, jadi bitrate
-      // cadangannya disamakan dengan 1080p supaya tidak jomplang
-      // di jalur estimasi durasi ini juga.
       best: 3800,
       '1080p': 3800,
       '720p': 2000,
@@ -339,29 +371,31 @@ export async function inspectMedia(rawUrl: string): Promise<MediaPreview> {
   return inspectMediaAttempt(rawUrl, false);
 }
 
-// Apakah info yt-dlp punya format media yang bisa diunduh (bukan hanya
-// storyboard)? Client web yang kena bot-check mengembalikan JSON tanpa
-// format media sama sekali, atau gagal dengan 'Requested format is not
-// available' — keduanya harus memicu fallback Android, bukan sukses palsu.
 function hasMediaFormat(info: any): boolean {
   const formats: any[] = Array.isArray(info?.formats) ? info.formats : [];
-  return formats.some((f) =>
-    f &&
-    typeof f.url === 'string' &&
-    f.url.startsWith('http') &&
-    ((f.vcodec && f.vcodec !== 'none') || (f.acodec && f.acodec !== 'none')) &&
-    !String(f.format_id || '').startsWith('sb')
+  if (formats.length === 0 && typeof info?.url === 'string' && info.url.startsWith('http')) {
+    return true;
+  }
+  return formats.some(
+    (f) =>
+      f &&
+      typeof f.url === 'string' &&
+      f.url.startsWith('http') &&
+      ((f.vcodec && f.vcodec !== 'none') || (f.acodec && f.acodec !== 'none')) &&
+      !String(f.format_id || '').startsWith('sb')
   );
 }
 
 function isYoutubeBotError(stderrData: string): boolean {
   const lower = (stderrData || '').toLowerCase();
-  return lower.includes('sign in to confirm') ||
+  return (
+    lower.includes('sign in to confirm') ||
     lower.includes('login required') ||
     lower.includes('requested format is not available') ||
     lower.includes('this video is unavailable') ||
     lower.includes('does not look like a netscape') ||
-    lower.includes('cookies');
+    lower.includes('cookies')
+  );
 }
 
 async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise<MediaPreview> {
@@ -376,7 +410,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
   const safeUrl = valResult.url;
   const platformInfo = detectPlatform(safeUrl);
 
-  // P2: cek resolusi DNS sebelum yt-dlp dipanggil (SSRF via DNS).
+  // Cek resolusi DNS sebelum yt-dlp dipanggil (SSRF via DNS)
   const dnsCheck = await checkHostResolvesPublic(new URL(safeUrl).hostname);
   if (!dnsCheck.ok) {
     throw new Error(dnsCheck.error || 'Domain ditolak demi keamanan.');
@@ -388,41 +422,25 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
       '--no-warnings',
       '--no-playlist',
       '--skip-download',
-      '--socket-timeout', '20',
+      '--socket-timeout',
+      '20',
     ];
 
-    // YouTube fallback (2026-11-02): client web dari IP VM ini kena
-    // bot-check YouTube — player API web mengembalikan tanpa format media
-    // sama sekali. Client Android masih mengembalikan format 18 (360p),
-    // jadi itu satu-satunya jalur tanpa login/cookies saat ini. Hanya
-    // dipakai sebagai percobaan kedua untuk YouTube, bukan untuk platform
-    // lain dan bukan sebagai client utama (supaya video yang masih bisa
-    // HD lewat web tidak ikut terkap ke 360p).
-    if (useAndroid) {
-      args.push('--extractor-args', 'youtube:player_client=android');
-    }
-    // Cookie YouTube (2026-11-02): kalau pengguna sudah mengupload
-    // cookie akunnya sendiri, client web dicoba dengan cookie itu dulu
-    // — dengan cookie, web biasanya lolos bot-check dan memberi HD,
-    // sehingga fallback Android tidak terpicu. Hanya untuk YouTube, dan
-    // hanya untuk percobaan web: Android adalah jalur tanpa login, jadi
-    // percobaan Android sengaja TANPA cookie supaya cookie yang rusak
-    // atau kedaluwarsa tidak ikut merusak fallback 360p.
-    if (platformInfo.platform === 'youtube' && !useAndroid) {
-      args.push(...getYoutubeCookiesArgs());
-      // PO token: hanya bersama cookie, hanya untuk web. Tanpa cookie,
-      // getPotArgs() kosong; tanpa server/plugin, juga kosong.
-      args.push(...getPotArgs());
-    }
-    args.push(safeUrl);
-
-    // Hanya bila YTDLP_NO_CHECK_CERTIFICATES=true (lihat config.ts):
-    // lingkungan dengan egress proxy MITM yang CA-nya tidak dipercaya
-    // bundle sertifikat bawaan yt-dlp, yang kalau tidak diaktifkan bisa
-    // gagal CERTIFICATE_VERIFY_FAILED dan berujung timeout di UI.
     if (config.ytdlpNoCheckCertificates) {
       args.push('--no-check-certificates');
     }
+
+    if (useAndroid) {
+      args.push('--extractor-args', 'youtube:player_client=android');
+    }
+
+    if (platformInfo.platform === 'youtube' && !useAndroid) {
+      args.push(...getYoutubeCookiesArgs());
+      args.push(...getPotArgs());
+    }
+
+    args.push(...getPlatformHeadersArgs(safeUrl, platformInfo.platform));
+    args.push('--', safeUrl);
 
     const child = spawn(config.ytdlpPath, args, {
       shell: false,
@@ -453,15 +471,13 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
       clearTimeout(timeout);
 
       if (code !== 0 || !stdoutData.trim()) {
-        // Percobaan kedua lewat Android, hanya untuk YouTube dan hanya
-        // untuk error bot/format. Kalau Android juga gagal, kembalikan
-        // error ASLI dari web (pesan login) — bukan error Android yang
-        // lebih membingungkan ('format not available').
         if (!useAndroid && platformInfo.platform === 'youtube' && isYoutubeBotError(stderrData)) {
-          inspectMediaAttempt(rawUrl, true).then(resolve).catch(() => {
-            const errorMsg = translateErrorMessage(stderrData || 'Gagal mengambil metadata media.');
-            reject(new Error(errorMsg));
-          });
+          inspectMediaAttempt(rawUrl, true)
+            .then(resolve)
+            .catch(() => {
+              const errorMsg = translateErrorMessage(stderrData || 'Gagal mengambil metadata media.');
+              reject(new Error(errorMsg));
+            });
           return;
         }
         const errorMsg = translateErrorMessage(stderrData || 'Gagal mengambil metadata media.');
@@ -471,17 +487,17 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
       try {
         const info = JSON.parse(stdoutData);
 
-        // Web sukses JSON tapi tanpa format media = bot-check terselubung.
         if (!useAndroid && platformInfo.platform === 'youtube' && !hasMediaFormat(info)) {
-          inspectMediaAttempt(rawUrl, true).then(resolve).catch(() => {
-            reject(new Error('Konten memerlukan login atau verifikasi usia dari platform sumber.'));
-          });
+          inspectMediaAttempt(rawUrl, true)
+            .then(resolve)
+            .catch(() => {
+              reject(new Error('Konten memerlukan login atau verifikasi usia dari platform sumber.'));
+            });
           return;
         }
 
         const duration = typeof info.duration === 'number' ? info.duration : undefined;
 
-        // Cek batas durasi jika dikonfigurasi
         if (config.maxDurationMinutes > 0 && duration && duration > config.maxDurationMinutes * 60) {
           return reject(
             new Error(
@@ -490,7 +506,6 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           );
         }
 
-        // Tentukan kualitas video yang didukung
         const videoQualities: QualityOption[] = [
           {
             id: 'best',
@@ -503,7 +518,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           {
             id: '1080p',
             label: '1080p Full HD',
-            resolution: '1920x1080',
+            resolution: '1080p',
             format: 'mp4',
             type: 'video',
             description: 'Kualitas Full HD sangat jernih dan tajam.',
@@ -512,7 +527,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           {
             id: '720p',
             label: '720p HD',
-            resolution: '1280x720',
+            resolution: '720p',
             format: 'mp4',
             type: 'video',
             description: 'Ukuran berkas seimbang dengan kualitas HD jernih.',
@@ -521,7 +536,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           {
             id: '480p',
             label: '480p SD',
-            resolution: '854x480',
+            resolution: '480p',
             format: 'mp4',
             type: 'video',
             description: 'Ukuran paling ringkas dan hemat kuota.',
@@ -529,7 +544,6 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           },
         ];
 
-        // Opsi audio MP3
         const audioQualities: QualityOption[] = [
           {
             id: 'mp3-best',
@@ -565,13 +579,11 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           },
         ];
 
-        // Cari thumbnail terbaik
         let thumbnail = info.thumbnail;
         if (!thumbnail && Array.isArray(info.thumbnails) && info.thumbnails.length > 0) {
           thumbnail = info.thumbnails[info.thumbnails.length - 1].url;
         }
 
-        // Ekstrak opsi subtitle yang tersedia
         const subtitles: { code: string; name: string }[] = [];
         if (info.subtitles && typeof info.subtitles === 'object') {
           for (const [code, val] of Object.entries(info.subtitles)) {
@@ -617,22 +629,18 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           directStreamUrl = safeUrl;
         }
 
-        // Kalau fallback Android, jangan tawarkan 1080p/720p/480p yang
-        // sebenarnya tidak ada — Android hanya memberi format 18 (360p),
-        // dan pilihan lain akan diam-diam jatuh ke 360p juga. Satu opsi
-        // 360p saja. Labelnya sengaja netral (2026-11-02, permintaan
-        // pemilik: situs publik "tinggal pakai", tanpa penjelasan soal
-        // IP/bot-check/login di UI).
         const effectiveVideoQualities = useAndroid
-          ? [{
-              id: 'best',
-              label: '360p',
-              resolution: '640x360',
-              format: 'mp4' as const,
-              type: 'video' as const,
-              description: 'Kualitas standar, ukuran ringkas.',
-              sizeFormatted: estimateOptionSize('best', 'video', info),
-            }]
+          ? [
+              {
+                id: 'best',
+                label: '360p',
+                resolution: '640x360',
+                format: 'mp4' as const,
+                type: 'video' as const,
+                description: 'Kualitas standar, ukuran ringkas.',
+                sizeFormatted: estimateOptionSize('best', 'video', info),
+              },
+            ]
           : videoQualities;
 
         const preview: MediaPreview = {

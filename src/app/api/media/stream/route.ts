@@ -1,7 +1,8 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import fs from 'fs';
 import { validateAndSanitizeUrl } from '@/lib/security';
 import { ensurePreviewMedia, getPreviewFilePath } from '@/lib/preview-service';
+import { createFileWebStream } from '@/lib/stream-response';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,7 +23,6 @@ export async function GET(req: NextRequest) {
     const safeUrl = validation.url;
     let filePath = getPreviewFilePath(safeUrl);
 
-    // Jika belum ada di disk, tunggu proses penyiapan preview media
     if (!fs.existsSync(filePath)) {
       const res = await ensurePreviewMedia(safeUrl);
       if (!res.ready || !res.filePath || !fs.existsSync(res.filePath)) {
@@ -33,15 +33,19 @@ export async function GET(req: NextRequest) {
 
     const stats = fs.statSync(filePath);
     const fileSize = stats.size;
+    if (fileSize <= 0) {
+      return new Response('Berkas pratinjau kosong.', { status: 404 });
+    }
+
     const rangeHeader = req.headers.get('range');
 
-    // Dukungan HTTP 206 Partial Content untuk kelancaran seeking HTML5 <video>
+    // Dukungan HTTP 206 Partial Content dengan stream cancel-safe
     if (rangeHeader && rangeHeader.startsWith('bytes=')) {
       const parts = rangeHeader.replace(/bytes=/, '').split('-');
       const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
 
-      if (isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
+      if (isNaN(start) || isNaN(end) || start < 0 || start >= fileSize || end >= fileSize || start > end) {
         return new Response('Rentang byte tidak valid.', {
           status: 416,
           headers: { 'Content-Range': `bytes */${fileSize}` },
@@ -49,14 +53,7 @@ export async function GET(req: NextRequest) {
       }
 
       const chunkSize = end - start + 1;
-      const nodeStream = fs.createReadStream(filePath, { start, end });
-      const webStream = new ReadableStream({
-        start(controller) {
-          nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-          nodeStream.on('end', () => controller.close());
-          nodeStream.on('error', (err) => controller.error(err));
-        },
-      });
+      const webStream = createFileWebStream(filePath, { start, end });
 
       return new Response(webStream, {
         status: 206,
@@ -71,14 +68,7 @@ export async function GET(req: NextRequest) {
     }
 
     // Streaming penuh jika tanpa range header
-    const nodeStream = fs.createReadStream(filePath);
-    const webStream = new ReadableStream({
-      start(controller) {
-        nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-        nodeStream.on('end', () => controller.close());
-        nodeStream.on('error', (err) => controller.error(err));
-      },
-    });
+    const webStream = createFileWebStream(filePath);
 
     return new Response(webStream, {
       status: 200,

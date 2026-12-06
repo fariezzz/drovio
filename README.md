@@ -124,11 +124,12 @@ HOST=0.0.0.0
 
 ## 5. Keamanan & Privasi
 
-- **Proteksi Anti-SSRF:** Memvalidasi seluruh URL masukan dan secara tegas menolak alamat loopback (`127.0.0.1`, `localhost`), alamat jaringan privat (RFC 1918: `10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`), alamat tautan lokal, dan skema protokol di luar HTTP/HTTPS.
-- **Sanitasi Nama Berkas Windows:** Membersihkan karakter terlarang (`\ / : * ? " < > |`) serta nama perangkat yang dilindungi sistem Windows (`CON, PRN, AUX, NUL, COM1-9, LPT1-9`).
-- **Pencegahan Directory Traversal:** Setiap akses berkas diverifikasi secara ketat agar tidak keluar dari direktori penyimpanan yang diizinkan.
-- **Eksekusi Aman Child Process:** Menggunakan `spawn` dengan parameter array eksplisit dan `shell: false` untuk mencegah injeksi perintah shell.
-- **Tanpa Penyimpanan Kredensial:** Aplikasi tidak meminta, memproses, atau menyimpan kata sandi akun sosial, token otentikasi, maupun kuki peramban pengguna.
+- **Proteksi Anti-SSRF Berlapis:** Memvalidasi seluruh URL masukan serta resolusi DNS (`node:net` `BlockList`), menolak alamat loopback (`127.0.0.1`, `localhost`, `::1`, `[::]`), alamat jaringan privat (RFC 1918, CGNAT, ULA IPv6, IPv4-mapped IPv6 hex), link-local, multicast, dan skema protokol di luar HTTP/HTTPS.
+- **Isolasi Sesi Privat & Signed Share Token:** Riwayat unduhan, daftar berkas kompresor/konverter lokal, dan akses berkas dikunci per sesi browser menggunakan cookie `HttpOnly` (`drovio_session`). Tombol **Bagikan** menerbitkan tautan bertanda tangan HMAC-SHA256 (`?share=...`) agar berkas tertentu dapat dibagikan lintas perangkat tanpa membuka riwayat sesi.
+- **Proteksi Endpoint Administratif:** Pengaturan cookie YouTube opsional (`/api/settings/youtube-cookies`), pengubah retensi pembersihan global, dan detail path sistem (`/api/system/health`) otomatis dibatasi hanya untuk akses lokal PC (`127.0.0.1`) atau header `ADMIN_SECRET` bila diakses jarak jauh.
+- **Sanitasi Nama Berkas Windows & Anti Directory Traversal:** Membersihkan karakter terlarang, nama perangkat sistem Windows (`CON, PRN, AUX, NUL, COM1-9, LPT1-9`), batas byte UTF-8 (120 byte), serta verifikasi `realpath` agar akses berkas tidak keluar dari direktori penyimpanan yang diizinkan.
+- **Eksekusi Aman Child Process:** Menggunakan `spawn` / `execFile` dengan parameter array eksplisit, pemisah `--`, dan `shell: false` untuk mencegah injeksi perintah shell.
+- **Pengelolaan Cookie YouTube Opsional & Terisolasi:** Aplikasi tidak meminta kata sandi akun sosial. Bila pemilik secara opsional mengunggah `cookies.txt` YouTube untuk bypass bot-check HD, hanya cookie domain `youtube.com`/`google.com` aktif yang disimpan secara terisolasi di `data/` (diabaikan Git) dan tidak pernah dikembalikan lewat API.
 
 ---
 

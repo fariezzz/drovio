@@ -3,6 +3,8 @@ import path from 'path';
 import { getConfig } from './config';
 import { getJobManager } from './job-queue';
 import { formatBytes } from './media-service';
+import { cleanSessionCompressedFiles, pruneCompressedResults } from './compressor/service';
+import { cleanSessionConvertedFiles, pruneConvertedResults } from './converter/service';
 
 export interface CleanupStatus {
   enabled: boolean;
@@ -23,18 +25,18 @@ class CleanupService {
 
   constructor() {
     const config = getConfig();
-    const envVal = parseInt(process.env.AUTO_CLEANUP_MINUTES || '60', 10);
-    this.retentionMinutes = isNaN(envVal) ? 60 : envVal;
+    this.retentionMinutes = config.autoCleanupMinutes;
 
-    // Mulai background worker pembersihan setiap 60 detik
     if (typeof setInterval !== 'undefined') {
       this.intervalTimer = setInterval(() => {
         this.runScheduledCleanup();
       }, 60 * 1000);
+      if (typeof (this.intervalTimer as unknown as { unref?: () => void }).unref === 'function') {
+        (this.intervalTimer as unknown as { unref: () => void }).unref();
+      }
     }
   }
 
-  // Dapatkan konfigurasi dan statistik saat ini
   public getStatus(): CleanupStatus {
     return {
       enabled: this.retentionMinutes > 0,
@@ -53,12 +55,10 @@ class CleanupService {
     };
   }
 
-  // Perbarui durasi retensi (menit)
   public setRetentionMinutes(minutes: number) {
     this.retentionMinutes = Math.max(0, Math.floor(minutes));
   }
 
-  // Jalankan pembersihan berkala
   public runScheduledCleanup(): { deletedFiles: number; deletedBytes: number } {
     if (this.retentionMinutes <= 0) {
       return { deletedFiles: 0, deletedBytes: 0 };
@@ -67,8 +67,7 @@ class CleanupService {
     return this.cleanFilesOlderThan(this.retentionMinutes);
   }
 
-  // Bersihkan hasil unduhan milik sesi browser yang sedang meminta.
-  // File milik sesi lain tidak pernah disentuh.
+  // Bersihkan hasil unduhan, subtitle, kompresi, dan konversi milik sesi peminta saja.
   public cleanNow(sessionId: string): { deletedFiles: number; deletedBytes: number; message: string } {
     const result = this.cleanOwnedFiles(sessionId);
 
@@ -89,18 +88,21 @@ class CleanupService {
 
     try {
       const jobManager = getJobManager();
-      for (const job of jobManager.listJobs(100)) {
+      for (const job of jobManager.listJobs({ sessionId, limit: 10000 })) {
         const isActive =
           job.status === 'pending' ||
           job.status === 'downloading' ||
           job.status === 'processing';
-        if (!isActive && job.ownerSessionId === sessionId && job.outputFilepath) {
-          filesToDelete.add(path.resolve(job.outputFilepath));
+        if (!isActive) {
+          if (job.outputFilepath) {
+            filesToDelete.add(path.resolve(job.outputFilepath));
+          }
+          if (job.subtitleFilepath) {
+            filesToDelete.add(path.resolve(job.subtitleFilepath));
+          }
         }
       }
-    } catch {
-      // Jika status pekerjaan tidak dapat dibaca, jangan hapus file apa pun.
-    }
+    } catch {}
 
     let deletedFiles = 0;
     let deletedBytes = 0;
@@ -113,17 +115,46 @@ class CleanupService {
         deletedBytes += stats.size;
         this.totalDeletedFiles++;
         this.totalDeletedBytes += stats.size;
-      } catch {
-        // Abaikan file yang terkunci atau tidak dapat dihapus.
-      }
+      } catch {}
     }
+
+    // Bersihkan juga berkas kompresi dan konversi milik sesi yang sama
+    try {
+      const compRes = cleanSessionCompressedFiles(sessionId);
+      deletedFiles += compRes.deletedFiles;
+      deletedBytes += compRes.deletedBytes;
+      this.totalDeletedFiles += compRes.deletedFiles;
+      this.totalDeletedBytes += compRes.deletedBytes;
+    } catch {}
+
+    try {
+      const convRes = cleanSessionConvertedFiles(sessionId);
+      deletedFiles += convRes.deletedFiles;
+      deletedBytes += convRes.deletedBytes;
+      this.totalDeletedFiles += convRes.deletedFiles;
+      this.totalDeletedBytes += convRes.deletedBytes;
+    } catch {}
+
+    // Sinkronkan status keberadaan file milik sesi
+    try {
+      const jobManager = getJobManager();
+      for (const job of jobManager.listJobs({ sessionId, limit: 10000 })) {
+        if (job.status === 'completed') {
+          if (job.outputFilepath) {
+            job.fileExists = fs.existsSync(job.outputFilepath);
+          }
+          if (job.subtitleFilepath) {
+            job.subtitleFileExists = fs.existsSync(job.subtitleFilepath);
+          }
+        }
+      }
+    } catch {}
 
     this.lastRunTime = Date.now();
     return { deletedFiles, deletedBytes };
   }
 
-  // Hapus berkas yang lebih lama dari N menit
-  private cleanFilesOlderThan(minutes: number): { deletedFiles: number; deletedBytes: number } {
+  public cleanFilesOlderThan(minutes: number): { deletedFiles: number; deletedBytes: number } {
     const config = getConfig();
     const now = Date.now();
     const cutoffTime = now - minutes * 60 * 1000;
@@ -147,7 +178,6 @@ class CleanupService {
         for (const entry of entries) {
           if (!entry.isFile()) continue;
 
-          // Jangan sentuh file konfigurasi atau file sementara yang sedang diunduh
           if (
             entry.name.startsWith('.') ||
             entry.name.endsWith('.part') ||
@@ -160,8 +190,6 @@ class CleanupService {
 
           try {
             const stats = fs.statSync(fullPath);
-
-            // Jika file lebih lama dari batas waktu retensi
             if (stats.mtimeMs < cutoffTime) {
               const size = stats.size;
               fs.unlinkSync(fullPath);
@@ -170,34 +198,41 @@ class CleanupService {
               this.totalDeletedFiles++;
               this.totalDeletedBytes += size;
             }
-          } catch {
-            // Abaikan jika file terkunci atau gagal diakses
-          }
+          } catch {}
         }
-      } catch {
-        // Abaikan error pembacaan folder
-      }
+      } catch {}
     }
 
     this.lastRunTime = now;
 
-    // Sinkronkan status ketersediaan file pada riwayat pekerjaan aktif
+    // Sinkronkan status ketersediaan file & pangkas entri memori yang sudah usang
     try {
       const jobManager = getJobManager();
-      for (const job of jobManager.listJobs(100)) {
-        if (job.status === 'completed' && job.outputFilepath) {
-          job.fileExists = fs.existsSync(job.outputFilepath);
+      for (const job of jobManager.listJobs({ limit: 10000 })) {
+        if (job.status === 'completed') {
+          if (job.outputFilepath) {
+            job.fileExists = fs.existsSync(job.outputFilepath);
+          }
+          if (job.subtitleFilepath) {
+            job.subtitleFileExists = fs.existsSync(job.subtitleFilepath);
+          }
         }
       }
-    } catch {
-      // Abaikan
-    }
+      jobManager.pruneExpiredJobs();
+    } catch {}
+
+    try {
+      pruneCompressedResults();
+    } catch {}
+
+    try {
+      pruneConvertedResults();
+    } catch {}
 
     return { deletedFiles, deletedBytes };
   }
 }
 
-// Global singleton instance
 declare global {
   // eslint-disable-next-line no-var
   var __cleanupServiceInstance: CleanupService | undefined;

@@ -1,23 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getJobManager } from '@/lib/job-queue';
-import {
-  getOrCreateSessionId,
-  setPrivateSessionCookie,
-} from '@/lib/private-history';
+import { getOrCreateSessionId, setPrivateSessionCookie } from '@/lib/private-history';
 import { canAccessPrivateJob, toPublicJob } from '@/lib/job-access';
 
 export const dynamic = 'force-dynamic';
 
 interface RouteContext {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 }
 
 export async function POST(req: NextRequest, { params }: RouteContext) {
+  const { id } = await params;
   const { sessionId, isNew } = getOrCreateSessionId(req);
   const manager = getJobManager();
-  const job = manager.getJob(params.id);
+  const job = manager.getJob(id);
 
   if (!job || !canAccessPrivateJob(job.ownerSessionId, sessionId)) {
     return NextResponse.json(
@@ -26,7 +24,7 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  const result = manager.cancelJob(params.id);
+  const result = manager.cancelJob(id);
   if (!result.success) {
     return NextResponse.json(
       { success: false, error: result.message },
@@ -34,7 +32,7 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     );
   }
 
-  const updatedJob = manager.getJob(params.id);
+  const updatedJob = manager.getJob(id);
   const response = NextResponse.json(
     {
       success: true,

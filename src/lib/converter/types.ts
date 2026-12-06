@@ -7,6 +7,7 @@ export interface ConversionOptions {
 
 export interface ConversionResult {
   id: string;
+  ownerSessionId?: string;
   originalName: string;
   convertedName: string;
   category: ConversionCategory;
@@ -18,4 +19,10 @@ export interface ConversionResult {
   filePath: string;
   mimeType: string;
   processingTimeMs: number;
+  createdAt?: number;
+  shareToken?: string;
 }
+
+export type PublicConversionResult = Omit<ConversionResult, 'filePath' | 'ownerSessionId'> & {
+  shareToken: string;
+};

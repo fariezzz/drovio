@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { inspectMedia } from '@/lib/media-service';
 import { validateAndSanitizeUrl } from '@/lib/security';
+import { getBatchPreviewLimiter } from '@/lib/concurrency';
 import { MediaPreview } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -17,15 +18,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Batasi maksimal 15 tautan untuk preview batch demi stabilitas
     const validUrls: string[] = [];
+    const seen = new Set<string>();
     const errors: { url: string; error: string }[] = [];
 
     for (const raw of urls.slice(0, 15)) {
       if (typeof raw !== 'string' || !raw.trim()) continue;
       const val = validateAndSanitizeUrl(raw);
       if (val.valid && val.url) {
-        validUrls.push(val.url);
+        if (!seen.has(val.url)) {
+          seen.add(val.url);
+          validUrls.push(val.url);
+        }
       } else {
         errors.push({ url: raw, error: val.error || 'URL tidak valid' });
       }
@@ -38,17 +42,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Eksekusi inspeksi metadata media secara konkuren (maksimal 5 bersamaan)
+    // Batasi eksekusi yt-dlp konkuren secara nyata (maksimal 4 bersamaan)
+    const limiter = getBatchPreviewLimiter();
     const previews: MediaPreview[] = [];
-    const inspectPromises = validUrls.map(async (u) => {
-      try {
-        const p = await inspectMedia(u);
-        return { success: true as const, preview: p };
-      } catch (err: unknown) {
-        const error = err as Error;
-        return { success: false as const, url: u, error: error.message };
-      }
-    });
+    const inspectPromises = validUrls.map((u) =>
+      limiter(async () => {
+        try {
+          const p = await inspectMedia(u);
+          return { success: true as const, preview: p };
+        } catch (err: unknown) {
+          const error = err as Error;
+          return { success: false as const, url: u, error: error.message };
+        }
+      })
+    );
 
     const results = await Promise.allSettled(inspectPromises);
 

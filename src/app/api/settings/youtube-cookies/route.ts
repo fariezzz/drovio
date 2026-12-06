@@ -4,29 +4,46 @@ import {
   saveYoutubeCookies,
   deleteYoutubeCookies,
 } from '@/lib/youtube-cookies';
+import { isAdminRequest } from '@/lib/admin-access';
 
 export const dynamic = 'force-dynamic';
 
-// GET: status saja. JANGAN PERNAH mengembalikan isi cookie.
-export async function GET() {
-  const status = getYoutubeCookieStatus();
-  return NextResponse.json({
-    success: true,
-    data: {
-      present: status.present,
-      youtubeCount: status.youtubeCount,
-      googleCount: status.googleCount,
-      earliestExpiry: status.earliestExpiry,
-      expired: status.expired,
+function forbiddenResponse() {
+  return NextResponse.json(
+    {
+      success: false,
+      error: 'Akses ditolak. Pengaturan cookie YouTube hanya diizinkan dari perangkat lokal (atau dengan ADMIN_SECRET).',
     },
-  }, {
-    headers: { 'Cache-Control': 'no-store' },
-  });
+    { status: 403, headers: { 'Cache-Control': 'no-store' } }
+  );
+}
+
+// GET: status saja. JANGAN PERNAH mengembalikan isi cookie.
+export async function GET(req: NextRequest) {
+  if (!isAdminRequest(req)) return forbiddenResponse();
+
+  const status = getYoutubeCookieStatus();
+  return NextResponse.json(
+    {
+      success: true,
+      data: {
+        present: status.present,
+        youtubeCount: status.youtubeCount,
+        googleCount: status.googleCount,
+        earliestExpiry: status.earliestExpiry,
+        expired: status.expired,
+      },
+    },
+    {
+      headers: { 'Cache-Control': 'no-store' },
+    }
+  );
 }
 
 // POST: upload file cookies.txt (multipart, field 'file').
-// Isi file TIDAK PERNAH dikembalikan di respons, juga tidak di-log.
 export async function POST(req: NextRequest) {
+  if (!isAdminRequest(req)) return forbiddenResponse();
+
   try {
     const formData = await req.formData().catch(() => null);
     if (!formData) {
@@ -72,7 +89,9 @@ export async function POST(req: NextRequest) {
 }
 
 // DELETE: hapus cookie yang tersimpan.
-export async function DELETE() {
+export async function DELETE(req: NextRequest) {
+  if (!isAdminRequest(req)) return forbiddenResponse();
+
   const deleted = deleteYoutubeCookies();
   return NextResponse.json({ success: true, data: { deleted } });
 }

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { MediaPreview, QualityOption } from '@/lib/types';
 import InteractiveVideoTrimmer, {
-  formatTimeStandard,
+  formatTrimTimestamp,
 } from './InteractiveVideoTrimmer';
 
 interface MediaPreviewCardProps {
@@ -34,8 +34,9 @@ export default function MediaPreviewCard({
   const [selectedType, setSelectedType] = useState<'video' | 'audio'>('video');
   const [selectedQuality, setSelectedQuality] = useState<string>('best');
 
-  // Fitur Pemotong Durasi Visual Interaktif
-  const totalDuration = preview.duration && preview.duration > 0 ? preview.duration : 180;
+  // Fitur Pemotong Durasi Visual Interaktif (hanya bila durasi media terdeteksi)
+  const hasKnownDuration = typeof preview.duration === 'number' && preview.duration > 0;
+  const totalDuration = hasKnownDuration ? preview.duration! : 0;
   const [isTrimEnabled, setIsTrimEnabled] = useState(false);
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(totalDuration);
@@ -54,11 +55,13 @@ export default function MediaPreviewCard({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    const hasCustomStart = startSec > 0.05;
+    const hasCustomEnd = endSec < totalDuration - 0.1;
     const trimOptions =
-      isTrimEnabled && (startSec > 0 || endSec < totalDuration)
+      hasKnownDuration && isTrimEnabled && (hasCustomStart || hasCustomEnd)
         ? {
-            trimStart: formatTimeStandard(startSec),
-            trimEnd: formatTimeStandard(endSec),
+            trimStart: hasCustomStart ? formatTrimTimestamp(startSec) : '00:00:00',
+            trimEnd: hasCustomEnd ? formatTrimTimestamp(endSec) : undefined,
           }
         : {};
 
@@ -238,43 +241,44 @@ export default function MediaPreviewCard({
             </div>
           </div>
 
-          {/* Fitur Pemotong Durasi Video Visual Interaktif */}
-          <div className="rounded-lg border border-obsidian-border bg-obsidian-lowest p-3 sm:p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <label className="flex items-center gap-2 text-xs font-medium text-white cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={isTrimEnabled}
-                  onChange={(e) => setIsTrimEnabled(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-obsidian-border bg-obsidian-surface text-cyan-400 focus:ring-0"
+          {/* Fitur Pemotong Durasi Media Visual Interaktif */}
+          {hasKnownDuration && (
+            <div className="rounded-lg border border-obsidian-border bg-obsidian-lowest p-3 sm:p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <label className="flex items-center gap-2 text-xs font-medium text-white cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={isTrimEnabled}
+                    onChange={(e) => setIsTrimEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-obsidian-border bg-obsidian-surface text-cyan-400 focus:ring-0"
+                  />
+                  <span className="flex items-center gap-1.5">
+                    <Scissors className="h-3.5 w-3.5 text-cyan-400" />
+                    Potong Durasi Media (Visual Interaktif)
+                  </span>
+                </label>
+                {preview.durationFormatted && (
+                  <span className="text-[11px] text-obsidian-faint font-mono">
+                    Total: {preview.durationFormatted}
+                  </span>
+                )}
+              </div>
+
+              {isTrimEnabled && (
+                <InteractiveVideoTrimmer
+                  totalDurationSec={totalDuration}
+                  startSec={startSec}
+                  endSec={endSec}
+                  mediaUrl={preview.url}
+                  thumbnailUrl={preview.thumbnail}
+                  onChange={(s, e) => {
+                    setStartSec(s);
+                    setEndSec(e);
+                  }}
                 />
-                <span className="flex items-center gap-1.5">
-                  <Scissors className="h-3.5 w-3.5 text-cyan-400" />
-                  Potong Durasi Video (Visual Interaktif)
-                </span>
-              </label>
-              {preview.durationFormatted && (
-                <span className="text-[11px] text-obsidian-faint font-mono">
-                  Total: {preview.durationFormatted}
-                </span>
               )}
             </div>
-
-            {/* Komponen Pemotong Video Interaktif dengan Pemutar Video Asli */}
-            {isTrimEnabled && (
-              <InteractiveVideoTrimmer
-                totalDurationSec={totalDuration}
-                startSec={startSec}
-                endSec={endSec}
-                mediaUrl={preview.url}
-                thumbnailUrl={preview.thumbnail}
-                onChange={(s, e) => {
-                  setStartSec(s);
-                  setEndSec(e);
-                }}
-              />
-            )}
-          </div>
+          )}
 
           {/* Opsi Subtitle (Khusus Video) */}
           {selectedType === 'video' && preview.subtitles && preview.subtitles.length > 0 && (

@@ -20,6 +20,7 @@ next-env.d.ts.bak
 
 # YouTube cookies — token sesi, JANGAN PERNAH masuk git/patch/backup
 /data/
+/state/
 youtube-cookies.txt
 *.cookies.txt
 

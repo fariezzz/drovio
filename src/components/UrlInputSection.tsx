@@ -34,7 +34,14 @@ interface UrlInputSectionProps {
   isLoading: boolean;
   onAnalyze: () => void;
   onBatchDownload?: (
-    items: Array<{ url: string; type: 'video' | 'audio'; qualityId: string; title: string; thumbnail?: string }>
+    items: Array<{
+      url: string;
+      type: 'video' | 'audio';
+      qualityId: string;
+      title: string;
+      thumbnail?: string;
+      youtubeClient?: 'android';
+    }>
   ) => void;
   isBatchDownloading?: boolean;
   errorMessage?: string;
@@ -132,6 +139,11 @@ export default function UrlInputSection({
           preview: p,
         }));
         setBatchItems(configured);
+        if (Array.isArray(data.errors) && data.errors.length > 0) {
+          setBatchError(
+            `${data.errors.length} tautan gagal diperiksa dan dilewati (${data.errors[0].error}).`
+          );
+        }
       } else {
         throw new Error('Tidak ada media yang berhasil dianalisis dari daftar tautan.');
       }
@@ -144,15 +156,22 @@ export default function UrlInputSection({
   };
 
   // Terapkan tipe atau resolusi yang sama ke SEMUA media dalam batch
+  // (hanya pilih kualitas yang memang tersedia pada opsi tiap item)
   const handleApplyMasterQuality = (targetQ: string, targetT: 'video' | 'audio' = masterType) => {
     setMasterQuality(targetQ);
     setMasterType(targetT);
     setBatchItems((prev) =>
-      prev.map((item) => ({
-        ...item,
-        type: targetT,
-        qualityId: targetQ,
-      }))
+      prev.map((item) => {
+        const opts = targetT === 'video' ? item.preview.videoQualities : item.preview.audioQualities;
+        const resolvedQ = opts.some((o) => o.id === targetQ)
+          ? targetQ
+          : opts[0]?.id || (targetT === 'video' ? 'best' : 'mp3-best');
+        return {
+          ...item,
+          type: targetT,
+          qualityId: resolvedQ,
+        };
+      })
     );
   };
 
@@ -192,6 +211,7 @@ export default function UrlInputSection({
       qualityId: it.qualityId,
       title: it.title,
       thumbnail: it.thumbnail,
+      youtubeClient: it.preview.youtubeFallback ? ('android' as const) : undefined,
     }));
     onBatchDownload(payload);
     // Bersihkan batch items setelah disubmit

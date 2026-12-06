@@ -2,20 +2,29 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { getCompressionResult } from '@/lib/compressor/service';
+import { getOrCreateSessionId } from '@/lib/private-history';
+import { canAccessPrivateJob } from '@/lib/job-access';
+import { verifyShareToken } from '@/lib/share-token';
+import { createFileWebStream } from '@/lib/stream-response';
 
 export const dynamic = 'force-dynamic';
 
 interface RouteContext {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 }
 
-export async function GET(_req: NextRequest, { params }: RouteContext) {
-  const { id } = params;
+export async function GET(req: NextRequest, { params }: RouteContext) {
+  const { id } = await params;
+  const { sessionId } = getOrCreateSessionId(req);
   const result = getCompressionResult(id);
 
-  if (!result || !result.filePath || !fs.existsSync(result.filePath)) {
+  const shareToken = req.nextUrl.searchParams.get('share');
+  const isOwner = Boolean(result && canAccessPrivateJob(result.ownerSessionId, sessionId));
+  const hasValidShare = Boolean(result && verifyShareToken('compress', id, shareToken));
+
+  if (!result || (!isOwner && !hasValidShare) || !result.filePath || !fs.existsSync(result.filePath)) {
     return NextResponse.json(
       { success: false, error: 'File terkompresi tidak ditemukan atau telah kedaluwarsa.' },
       { status: 404 }
@@ -24,21 +33,12 @@ export async function GET(_req: NextRequest, { params }: RouteContext) {
 
   try {
     const stats = fs.statSync(result.filePath);
-    const filename = result.compressedName || path.basename(result.filePath).replace(/\s*\[cmp_[^\]]+\]/g, '');
+    const filename =
+      result.compressedName || path.basename(result.filePath).replace(/\s*\[cmp_[^\]]+\]/g, '');
     const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
     const encodedFilename = encodeURIComponent(filename);
 
-    const nodeStream = fs.createReadStream(result.filePath);
-    const webStream = new ReadableStream({
-      start(controller) {
-        nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-        nodeStream.on('end', () => controller.close());
-        nodeStream.on('error', (err) => controller.error(err));
-      },
-      cancel() {
-        nodeStream.destroy();
-      },
-    });
+    const webStream = createFileWebStream(result.filePath);
 
     return new Response(webStream, {
       status: 200,

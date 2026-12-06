@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getJobManager } from '@/lib/job-queue';
-import { validateAndSanitizeUrl, detectPlatform, checkHostResolvesPublic } from '@/lib/security';
+import {
+  validateAndSanitizeUrl,
+  detectPlatform,
+  checkHostResolvesPublic,
+  isValidTrimTimestamp,
+  isValidSubtitleLang,
+  isValidQualityId,
+} from '@/lib/security';
 import { DownloadRequest } from '@/lib/types';
 import { deletePreviewMedia } from '@/lib/preview-service';
-import {
-  getOrCreateSessionId,
-  setPrivateSessionCookie,
-} from '@/lib/private-history';
+import { getOrCreateSessionId, setPrivateSessionCookie } from '@/lib/private-history';
 import { toPublicJob, toPublicJobs } from '@/lib/job-access';
 
 export const dynamic = 'force-dynamic';
@@ -14,7 +18,7 @@ export const dynamic = 'force-dynamic';
 export async function GET(req: NextRequest) {
   const manager = getJobManager();
   const { sessionId, isNew } = getOrCreateSessionId(req);
-  const jobs = manager.listJobs().filter((job) => job.ownerSessionId === sessionId);
+  const jobs = manager.listJobs({ sessionId, limit: 30 });
   const response = NextResponse.json(
     {
       success: true,
@@ -36,7 +40,8 @@ export async function POST(req: NextRequest) {
   try {
     const { sessionId, isNew } = getOrCreateSessionId(req);
     const body = await req.json().catch(() => ({}));
-    const { url, type, qualityId, title, thumbnail, trimStart, trimEnd, subtitleLang, youtubeClient } = body;
+    const { url, type, qualityId, title, thumbnail, trimStart, trimEnd, subtitleLang, youtubeClient } =
+      body;
 
     if (!url || typeof url !== 'string') {
       return NextResponse.json(
@@ -53,7 +58,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // P2: cek resolusi DNS sebelum job dibuat (SSRF via DNS).
     const dnsCheck = await checkHostResolvesPublic(new URL(validation.url).hostname);
     if (!dnsCheck.ok) {
       return NextResponse.json(
@@ -69,11 +73,44 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!qualityId || typeof qualityId !== 'string') {
+    if (!qualityId || typeof qualityId !== 'string' || !isValidQualityId(type, qualityId)) {
       return NextResponse.json(
-        { success: false, error: 'Pilihan format / kualitas harus ditentukan.' },
+        { success: false, error: 'Pilihan format atau kualitas media tidak valid.' },
         { status: 400 }
       );
+    }
+
+    let safeTrimStart: string | undefined;
+    if (typeof trimStart === 'string' && trimStart.trim()) {
+      if (!isValidTrimTimestamp(trimStart)) {
+        return NextResponse.json(
+          { success: false, error: 'Format waktu awal potongan (trimStart) tidak valid.' },
+          { status: 400 }
+        );
+      }
+      safeTrimStart = trimStart.trim();
+    }
+
+    let safeTrimEnd: string | undefined;
+    if (typeof trimEnd === 'string' && trimEnd.trim()) {
+      if (!isValidTrimTimestamp(trimEnd)) {
+        return NextResponse.json(
+          { success: false, error: 'Format waktu akhir potongan (trimEnd) tidak valid.' },
+          { status: 400 }
+        );
+      }
+      safeTrimEnd = trimEnd.trim();
+    }
+
+    let safeSubtitleLang: string | undefined;
+    if (typeof subtitleLang === 'string' && subtitleLang.trim() && subtitleLang.trim() !== 'none') {
+      if (!isValidSubtitleLang(subtitleLang)) {
+        return NextResponse.json(
+          { success: false, error: 'Kode bahasa subtitle tidak valid.' },
+          { status: 400 }
+        );
+      }
+      safeSubtitleLang = subtitleLang.trim();
     }
 
     const platformInfo = detectPlatform(validation.url);
@@ -81,23 +118,21 @@ export async function POST(req: NextRequest) {
       url: validation.url,
       type,
       qualityId,
-      trimStart: typeof trimStart === 'string' && trimStart.trim() ? trimStart.trim() : undefined,
-      trimEnd: typeof trimEnd === 'string' && trimEnd.trim() ? trimEnd.trim() : undefined,
-      subtitleLang: typeof subtitleLang === 'string' && subtitleLang.trim() ? subtitleLang.trim() : undefined,
-      // Hanya 'android' yang diizinkan; nilai lain diabaikan.
+      trimStart: safeTrimStart,
+      trimEnd: safeTrimEnd,
+      subtitleLang: type === 'video' ? safeSubtitleLang : undefined,
       youtubeClient: youtubeClient === 'android' ? 'android' : undefined,
     };
 
     const manager = getJobManager();
     const job = manager.createJob(downloadReq, {
-      title: (title && typeof title === 'string') ? title.slice(0, 200) : 'Media Unduhan',
+      title: title && typeof title === 'string' ? title.slice(0, 200) : 'Media Unduhan',
       ownerSessionId: sessionId,
       platform: platformInfo.platform,
       platformName: platformInfo.platformName,
       thumbnail: typeof thumbnail === 'string' ? thumbnail : undefined,
     });
 
-    // Otomatis hapus berkas cache preview setelah pengguna mengklik unduh untuk menghemat ruang disk
     deletePreviewMedia(validation.url);
 
     const response = NextResponse.json(

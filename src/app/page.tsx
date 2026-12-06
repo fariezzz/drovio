@@ -9,12 +9,13 @@ import BatchActiveJobsCard from '@/components/BatchActiveJobsCard';
 import RecentDownloadsList from '@/components/RecentDownloadsList';
 import FileCompressorSection from '@/components/FileCompressorSection';
 import FileConverterSection from '@/components/FileConverterSection';
-// YoutubeCookiesSettings sengaja TIDAK diimpor di halaman publik
-// (2026-11-02, permintaan pemilik: situs untuk publik, "tinggal pakai").
-// Komponen dan API-nya tetap ada di codebase untuk pemilik, yang bisa
-// mengupload cookie lewat API langsung, tapi tidak ditampilkan ke publik.
+// YoutubeCookiesSettings sengaja tidak ditampilkan di halaman publik
+// (situs siap pakai tanpa panel teknis; akses API cookie dibatasi lokal/ADMIN_SECRET).
 import { MediaPreview, Job } from '@/lib/types';
 import { ShieldCheck, Zap } from 'lucide-react';
+
+const isJobRunning = (j: Job) =>
+  j.status === 'pending' || j.status === 'downloading' || j.status === 'processing';
 
 export default function HomePage() {
   const [activeTab, setActiveTab] = useState<'downloader' | 'compressor' | 'converter'>('downloader');
@@ -24,20 +25,40 @@ export default function HomePage() {
   const [analyzeError, setAnalyzeError] = useState<string | undefined>(undefined);
   const [preview, setPreview] = useState<MediaPreview | null>(null);
 
-  // Daftar pekerjaan yang sedang aktif (mendukung 1 atau banyak dari batch)
   const [activeJobs, setActiveJobs] = useState<Job[]>([]);
   const [recentJobs, setRecentJobs] = useState<Job[]>([]);
   const [isLoadingJobs, setIsLoadingJobs] = useState(false);
   const [isBatchDownloading, setIsBatchDownloading] = useState(false);
+  const [preselectedCompressFile, setPreselectedCompressFile] = useState<string | null>(null);
 
-  // Ambil daftar riwayat unduhan
+  const hasHydratedActiveRef = useRef(false);
+
+  // Ambil daftar riwayat unduhan dan pulihkan unduhan aktif bila halaman baru di-refresh (F5)
   const fetchRecentJobs = useCallback(async () => {
     setIsLoadingJobs(true);
     try {
       const res = await fetch('/api/jobs', { cache: 'no-store' });
       const data = await res.json();
       if (data.success && Array.isArray(data.data)) {
-        setRecentJobs(data.data);
+        const fetched: Job[] = data.data;
+        setRecentJobs(fetched);
+
+        if (!hasHydratedActiveRef.current) {
+          hasHydratedActiveRef.current = true;
+          const running = fetched.filter(isJobRunning);
+          if (running.length > 0) {
+            setActiveJobs((prev) => {
+              const existingIds = new Set(prev.map((j) => j.id));
+              const merged = [...prev];
+              for (const job of running) {
+                if (!existingIds.has(job.id)) {
+                  merged.push(job);
+                }
+              }
+              return merged;
+            });
+          }
+        }
       }
     } catch {
       // Abaikan error fetch
@@ -51,15 +72,10 @@ export default function HomePage() {
   }, [fetchRecentJobs]);
 
   // Polling status untuk semua pekerjaan yang sedang aktif setiap 800ms
-  const activeJobsRef = useRef<Job[]>([]);
-  activeJobsRef.current = activeJobs;
+  const hasRunningJobs = activeJobs.some(isJobRunning);
 
   useEffect(() => {
-    const hasPendingOrDownloading = activeJobs.some(
-      (j) => j.status === 'pending' || j.status === 'downloading' || j.status === 'processing'
-    );
-
-    if (!hasPendingOrDownloading) return;
+    if (!hasRunningJobs) return;
 
     const interval = setInterval(async () => {
       try {
@@ -67,12 +83,7 @@ export default function HomePage() {
         const data = await res.json();
         if (data.success && Array.isArray(data.data)) {
           const map = new Map<string, Job>(data.data.map((j: Job) => [j.id, j]));
-
-          // Perbarui semua pekerjaan yang sedang aktif dengan data terkini dari backend
-          setActiveJobs((prev) =>
-            prev.map((oldJob) => map.get(oldJob.id) || oldJob)
-          );
-
+          setActiveJobs((prev) => prev.map((oldJob) => map.get(oldJob.id) || oldJob));
           setRecentJobs(data.data);
         }
       } catch {
@@ -81,7 +92,7 @@ export default function HomePage() {
     }, 800);
 
     return () => clearInterval(interval);
-  }, [activeJobs]);
+  }, [hasRunningJobs]);
 
   // Aksi Analisis URL
   const handleAnalyze = async () => {
@@ -117,7 +128,12 @@ export default function HomePage() {
   const handleStartDownload = async (
     type: 'video' | 'audio',
     qualityId: string,
-    options?: { trimStart?: string; trimEnd?: string; subtitleLang?: string; youtubeClient?: 'android' }
+    options?: {
+      trimStart?: string;
+      trimEnd?: string;
+      subtitleLang?: string;
+      youtubeClient?: 'android';
+    }
   ) => {
     if (!preview) return;
 
@@ -144,8 +160,11 @@ export default function HomePage() {
         throw new Error(data.error || 'Gagal memulai unduhan.');
       }
 
-      // Masukkan pekerjaan tunggal ke daftar aktif
-      setActiveJobs([data.data]);
+      // Pertahankan pekerjaan lain yang masih aktif berjalan alih-alih menimpanya
+      setActiveJobs((prev) => {
+        const stillRunning = prev.filter(isJobRunning);
+        return [data.data, ...stillRunning];
+      });
       setPreview(null);
       fetchRecentJobs();
     } catch (err: unknown) {
@@ -158,7 +177,14 @@ export default function HomePage() {
 
   // Unduhan Batch (Banyak Tautan dengan Kustomisasi Resolusi)
   const handleBatchDownload = async (
-    items: Array<{ url: string; type: 'video' | 'audio'; qualityId: string; title: string; thumbnail?: string }>
+    items: Array<{
+      url: string;
+      type: 'video' | 'audio';
+      qualityId: string;
+      title: string;
+      thumbnail?: string;
+      youtubeClient?: 'android';
+    }>
   ) => {
     if (items.length === 0) return;
 
@@ -177,9 +203,17 @@ export default function HomePage() {
         throw new Error(data.error || 'Gagal menambahkan antrean unduhan batch.');
       }
 
-      // Tampilkan SEMUA pekerjaan dari batch ini di antrean aktif
       if (Array.isArray(data.data) && data.data.length > 0) {
-        setActiveJobs(data.data);
+        setActiveJobs((prev) => {
+          const stillRunning = prev.filter(isJobRunning);
+          return [...data.data, ...stillRunning];
+        });
+      }
+
+      if (Array.isArray(data.errors) && data.errors.length > 0) {
+        setAnalyzeError(
+          `${data.errors.length} tautan tidak dapat dimasukkan ke antrean (${data.errors[0].error}).`
+        );
       }
 
       fetchRecentJobs();
@@ -192,20 +226,20 @@ export default function HomePage() {
   };
 
   // Batalkan Unduhan
-  const handleCancelJob = async (jobId: string) => {
+  const handleCancelJob = async (jobId: string): Promise<boolean> => {
     try {
       const res = await fetch(`/api/jobs/${jobId}/cancel`, {
         method: 'POST',
       });
       const data = await res.json();
       if (data.success && data.data) {
-        setActiveJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? data.data : j))
-        );
+        setActiveJobs((prev) => prev.map((j) => (j.id === jobId ? data.data : j)));
         fetchRecentJobs();
+        return true;
       }
+      return false;
     } catch {
-      // Abaikan
+      return false;
     }
   };
 
@@ -227,7 +261,8 @@ export default function HomePage() {
     }, 100);
   };
 
-  const handleCompressFromHistory = (_filename: string) => {
+  const handleCompressFromHistory = (filename: string) => {
+    setPreselectedCompressFile(filename);
     setActiveTab('compressor');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -235,19 +270,15 @@ export default function HomePage() {
   return (
     <div className="min-h-screen bg-obsidian-canvas text-white flex flex-col justify-between">
       <div>
-        {/* Navbar */}
         <Navbar
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           onScrollToHistory={handleScrollToHistory}
         />
 
-        {/* Container Utama */}
         <main className="mx-auto max-w-[1100px] px-4 py-8 space-y-6">
-          {/* Tab Content 1: Pengunduh Media */}
           {activeTab === 'downloader' && (
             <div className="space-y-6">
-              {/* Bagian Input URL (Tunggal & Batch) */}
               <UrlInputSection
                 url={url}
                 setUrl={setUrl}
@@ -259,7 +290,16 @@ export default function HomePage() {
                 onClearError={() => setAnalyzeError(undefined)}
               />
 
-              {/* Tampilan Pekerjaan Aktif: Tunggal vs Batch Multi-Link */}
+              {/* Kartu Pratinjau Media selalu tampil saat hasil analisis tersedia */}
+              {preview && (
+                <MediaPreviewCard
+                  key={`${preview.id}_${preview.url}`}
+                  preview={preview}
+                  onStartDownload={handleStartDownload}
+                  isStarting={isStartingDownload}
+                />
+              )}
+
               {activeJobs.length === 1 && (
                 <ActiveJobCard
                   job={activeJobs[0]}
@@ -277,34 +317,24 @@ export default function HomePage() {
                 />
               )}
 
-              {/* Kartu Pratinjau Media (Hanya muncul jika tidak ada unduhan aktif yang menumpuk) */}
-              {preview && activeJobs.length === 0 && (
-                <MediaPreviewCard
-                  preview={preview}
-                  onStartDownload={handleStartDownload}
-                  isStarting={isStartingDownload}
-                />
-              )}
-
-              {/* Daftar Riwayat Unduhan */}
               <RecentDownloadsList
                 jobs={recentJobs}
                 onRefresh={fetchRecentJobs}
                 isLoading={isLoadingJobs}
                 onCompressFile={handleCompressFromHistory}
               />
-
             </div>
           )}
 
-          {/* Tab Content 2: Kompresor Berkas */}
           {activeTab === 'compressor' && (
             <div className="space-y-6">
-              <FileCompressorSection />
+              <FileCompressorSection
+                initialLocalFilename={preselectedCompressFile}
+                onConsumeInitialFile={() => setPreselectedCompressFile(null)}
+              />
             </div>
           )}
 
-          {/* Tab Content 3: Konversi Format Berkas */}
           {activeTab === 'converter' && (
             <div className="space-y-6">
               <FileConverterSection />
@@ -313,10 +343,11 @@ export default function HomePage() {
         </main>
       </div>
 
-      {/* Footer Publik Bersih */}
       <footer className="border-t border-obsidian-border bg-obsidian-lowest py-6 text-center text-xs text-obsidian-faint">
         <div className="mx-auto max-w-[1100px] px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <span>&copy; 2026 Drovio. Unduh media, kompres, dan konversi berkas dengan mudah dan aman.</span>
+          <span>
+            &copy; 2026 Drovio. Unduh media, kompres, dan konversi berkas dengan mudah dan aman.
+          </span>
           <div className="flex items-center gap-4 text-obsidian-muted">
             <span className="flex items-center gap-1.5">
               <ShieldCheck className="h-4 w-4 text-violet-accent" /> Privasi Terjamin

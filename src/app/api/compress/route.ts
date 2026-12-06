@@ -1,16 +1,39 @@
 import { NextRequest, NextResponse } from 'next/server';
-import path from 'path';
 import fs from 'fs';
-import { executeCompression, detectFileCategory } from '@/lib/compressor/service';
+import path from 'path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import {
+  executeCompression,
+  detectFileCategory,
+  toPublicCompressionResult,
+} from '@/lib/compressor/service';
 import { CompressionOptions } from '@/lib/compressor/types';
 import { getConfig } from '@/lib/config';
-import { isPathInside } from '@/lib/security';
+import { getJobManager } from '@/lib/job-queue';
+import { isPathInside, sanitizeWindowsFilename } from '@/lib/security';
+import { getOrCreateSessionId, setPrivateSessionCookie } from '@/lib/private-history';
 
 export const dynamic = 'force-dynamic';
 
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+
 export async function POST(req: NextRequest) {
   try {
+    const { sessionId, isNew } = getOrCreateSessionId(req);
     const contentType = req.headers.get('content-type') || '';
+
+    // Tolak ukuran upload > 1 GB lebih awal sebelum req.formData() mengalokasikan memori
+    const contentLengthHeader = req.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (!Number.isNaN(declaredBytes) && declaredBytes > MAX_UPLOAD_BYTES + 10 * 1024 * 1024) {
+        return NextResponse.json(
+          { success: false, error: 'Ukuran file melebihi batas maksimal 1 GB.' },
+          { status: 413 }
+        );
+      }
+    }
 
     // Kasus 1: Upload file via multipart/form-data
     if (contentType.includes('multipart/form-data')) {
@@ -25,25 +48,19 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const originalName = file.name || 'file-upload';
-      const arrayBuffer = await file.arrayBuffer();
-      // P3: batas upload 1 GB. Sebelumnya tidak ada batas sama sekali dan
-      // file dimuat penuh ke memori (Buffer + Sharp/gzip), jadi file raksasa
-      // bisa menghabiskan memori server. 1 GB masih longgar untuk video
-      // pada umumnya, tapi mencegah upload tanpa batas. Catatan: ini
-      // pengecekan setelah formData dimuat (keterbatasan Next.js route),
-      // bukan streaming parser — tetap lebih aman daripada tanpa batas.
-      if (arrayBuffer.byteLength > 1024 * 1024 * 1024) {
+      if (file.size > MAX_UPLOAD_BYTES) {
         return NextResponse.json(
-          { success: false, error: 'Ukuran file melebihi batas 1 GB.' },
+          { success: false, error: 'Ukuran file melebihi batas maksimal 1 GB.' },
           { status: 413 }
         );
       }
-      const buffer = Buffer.from(arrayBuffer);
 
+      const originalName = file.name || 'file-upload';
       let options: CompressionOptions;
       try {
-        options = optionsRaw ? JSON.parse(optionsRaw) : { fileCategory: detectFileCategory(originalName, file.type) };
+        options = optionsRaw
+          ? JSON.parse(optionsRaw)
+          : { fileCategory: detectFileCategory(originalName, file.type) };
       } catch {
         options = { fileCategory: detectFileCategory(originalName, file.type) };
       }
@@ -52,15 +69,57 @@ export async function POST(req: NextRequest) {
         options.fileCategory = detectFileCategory(originalName, file.type);
       }
 
-      const result = await executeCompression(originalName, { buffer }, options);
+      let result;
+      // Alirkan video/audio langsung ke disk tanpa duplikasi ArrayBuffer + Buffer besar di RAM
+      if (options.fileCategory === 'video' || options.fileCategory === 'audio') {
+        const config = getConfig();
+        const compressedDir = path.join(config.downloadDir, 'compressed');
+        if (!fs.existsSync(compressedDir)) {
+          fs.mkdirSync(compressedDir, { recursive: true });
+        }
+        const safeName = sanitizeWindowsFilename(originalName, 'upload-media');
+        const tempPath = path.join(
+          compressedDir,
+          `upload_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName}`
+        );
+        const nodeReadable = Readable.fromWeb(file.stream() as unknown as Parameters<typeof Readable.fromWeb>[0]);
+        await pipeline(nodeReadable, fs.createWriteStream(tempPath));
 
-      return NextResponse.json({
-        success: true,
-        data: result,
-      });
+        result = await executeCompression(
+          originalName,
+          { localFilePath: tempPath, cleanupLocalSource: true },
+          options,
+          sessionId
+        );
+      } else {
+        const arrayBuffer = await file.arrayBuffer();
+        if (arrayBuffer.byteLength > MAX_UPLOAD_BYTES) {
+          return NextResponse.json(
+            { success: false, error: 'Ukuran file melebihi batas maksimal 1 GB.' },
+            { status: 413 }
+          );
+        }
+        const buffer = Buffer.from(arrayBuffer);
+        result = await executeCompression(originalName, { buffer }, options, sessionId);
+      }
+
+      const response = NextResponse.json(
+        {
+          success: true,
+          data: toPublicCompressionResult(result),
+        },
+        {
+          headers: {
+            'Cache-Control': 'private, no-store',
+            Vary: 'Cookie',
+          },
+        }
+      );
+      if (isNew) setPrivateSessionCookie(response, sessionId, req.nextUrl.protocol === 'https:');
+      return response;
     }
 
-    // Kasus 2: Kompres file yang sudah ada di folder downloads/ via JSON
+    // Kasus 2: Kompres berkas lokal dari unduhan milik sesi ini sendiri
     const body = await req.json().catch(() => ({}));
     const { localFilename, options: jsonOptions } = body;
 
@@ -71,12 +130,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const ownedJob = getJobManager().getOwnedCompletedJobByFilename(sessionId, localFilename);
     const config = getConfig();
-    const candidatePath = path.join(config.downloadDir, path.basename(localFilename));
-
-    if (!isPathInside(config.downloadDir, candidatePath) || !fs.existsSync(candidatePath)) {
+    if (
+      !ownedJob ||
+      !ownedJob.outputFilepath ||
+      !isPathInside(config.downloadDir, ownedJob.outputFilepath) ||
+      !fs.existsSync(ownedJob.outputFilepath)
+    ) {
       return NextResponse.json(
-        { success: false, error: 'File lokal tidak ditemukan di folder unduhan.' },
+        { success: false, error: 'File lokal tidak ditemukan atau tidak termasuk sesi Anda.' },
         { status: 404 }
       );
     }
@@ -86,15 +149,26 @@ export async function POST(req: NextRequest) {
     };
 
     const result = await executeCompression(
-      localFilename,
-      { localFilePath: candidatePath },
-      options
+      path.basename(ownedJob.outputFilepath),
+      { localFilePath: ownedJob.outputFilepath },
+      options,
+      sessionId
     );
 
-    return NextResponse.json({
-      success: true,
-      data: result,
-    });
+    const response = NextResponse.json(
+      {
+        success: true,
+        data: toPublicCompressionResult(result),
+      },
+      {
+        headers: {
+          'Cache-Control': 'private, no-store',
+          Vary: 'Cookie',
+        },
+      }
+    );
+    if (isNew) setPrivateSessionCookie(response, sessionId, req.nextUrl.protocol === 'https:');
+    return response;
   } catch (err: unknown) {
     const error = err as Error;
     return NextResponse.json(

@@ -42,6 +42,7 @@ export interface CompressionOptions {
 
 export interface CompressionResult {
   id: string;
+  ownerSessionId?: string;
   originalName: string;
   compressedName: string;
   fileCategory: FileCategory;
@@ -50,11 +51,15 @@ export interface CompressionResult {
   compressedSize: number;
   compressedSizeFormatted: string;
   savedBytes: number;
-  savedPercent: number; // persentase penghematan (misal 45.2)
+  savedPercent: number;
   filePath: string;
   mimeType: string;
   processingTimeMs: number;
-  // P1: true bila hasil kompresi ternyata >= ukuran asli, sehingga file
-  // yang dikembalikan adalah file asli (bukan hasil kompresi yang membesar).
+  createdAt?: number;
   originalKept?: boolean;
+  shareToken?: string;
 }
+
+export type PublicCompressionResult = Omit<CompressionResult, 'filePath' | 'ownerSessionId'> & {
+  shareToken: string;
+};

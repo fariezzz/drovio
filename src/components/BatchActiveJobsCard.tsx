@@ -41,7 +41,8 @@ export default function BatchActiveJobsCard({
 
   const handleShare = async (job: Job) => {
     if (typeof window === 'undefined') return;
-    const downloadUrl = `${window.location.origin}/api/jobs/${job.id}/file`;
+    const shareQuery = job.shareToken ? `?share=${encodeURIComponent(job.shareToken)}` : '';
+    const downloadUrl = `${window.location.origin}/api/jobs/${job.id}/file${shareQuery}`;
 
     if (navigator.share) {
       try {
