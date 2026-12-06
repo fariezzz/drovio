@@ -40,8 +40,19 @@ export async function POST(req: NextRequest) {
   try {
     const { sessionId, isNew } = getOrCreateSessionId(req);
     const body = await req.json().catch(() => ({}));
-    const { url, type, qualityId, title, thumbnail, trimStart, trimEnd, subtitleLang, youtubeClient } =
-      body;
+    const {
+      url,
+      type,
+      qualityId,
+      title,
+      thumbnail,
+      trimStart,
+      trimEnd,
+      subtitleLang,
+      youtubeClient,
+      estimatedSizeBytes,
+      durationSeconds,
+    } = body;
 
     if (!url || typeof url !== 'string') {
       return NextResponse.json(
@@ -113,6 +124,22 @@ export async function POST(req: NextRequest) {
       safeSubtitleLang = subtitleLang.trim();
     }
 
+    const safeEstimatedSizeBytes =
+      typeof estimatedSizeBytes === 'number' &&
+      Number.isFinite(estimatedSizeBytes) &&
+      estimatedSizeBytes > 0 &&
+      estimatedSizeBytes <= 100 * 1024 * 1024 * 1024
+        ? Math.round(estimatedSizeBytes)
+        : undefined;
+
+    const safeDurationSeconds =
+      typeof durationSeconds === 'number' &&
+      Number.isFinite(durationSeconds) &&
+      durationSeconds > 0 &&
+      durationSeconds <= 86400
+        ? durationSeconds
+        : undefined;
+
     const platformInfo = detectPlatform(validation.url);
     const downloadReq: DownloadRequest = {
       url: validation.url,
@@ -122,6 +149,8 @@ export async function POST(req: NextRequest) {
       trimEnd: safeTrimEnd,
       subtitleLang: type === 'video' ? safeSubtitleLang : undefined,
       youtubeClient: youtubeClient === 'android' ? 'android' : undefined,
+      estimatedSizeBytes: safeEstimatedSizeBytes,
+      durationSeconds: safeDurationSeconds,
     };
 
     const manager = getJobManager();

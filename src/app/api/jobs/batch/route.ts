@@ -20,6 +20,8 @@ interface BatchItemPayload {
   title?: string;
   thumbnail?: string;
   youtubeClient?: 'android';
+  estimatedSizeBytes?: number;
+  durationSeconds?: number;
 }
 
 export async function POST(req: NextRequest) {
@@ -79,11 +81,29 @@ export async function POST(req: NextRequest) {
           ? item.qualityId
           : defaultQuality;
 
+      const safeEstimatedBytes =
+        typeof item.estimatedSizeBytes === 'number' &&
+        Number.isFinite(item.estimatedSizeBytes) &&
+        item.estimatedSizeBytes > 0 &&
+        item.estimatedSizeBytes <= 100 * 1024 * 1024 * 1024
+          ? Math.round(item.estimatedSizeBytes)
+          : undefined;
+
+      const safeDurationSec =
+        typeof item.durationSeconds === 'number' &&
+        Number.isFinite(item.durationSeconds) &&
+        item.durationSeconds > 0 &&
+        item.durationSeconds <= 86400
+          ? item.durationSeconds
+          : undefined;
+
       const downloadReq: DownloadRequest = {
         url: validation.url,
         type: chosenType,
         qualityId: chosenQuality,
         youtubeClient: item.youtubeClient === 'android' ? 'android' : undefined,
+        estimatedSizeBytes: safeEstimatedBytes,
+        durationSeconds: safeDurationSec,
       };
 
       const jobTitle =

@@ -5,6 +5,7 @@ import path from 'path';
 import { getConfig } from './config';
 import { sanitizeWindowsFilename } from './security';
 import {
+  buildDurationMatchFilter,
   buildVideoFormatSelector,
   formatBytes,
   getPlatformHeadersArgs,
@@ -14,6 +15,11 @@ import type { Job, JobStatus, DownloadRequest, PlatformType } from './types';
 import { deletePreviewMedia } from './preview-service';
 import { getYoutubeCookiesArgs } from './youtube-cookies';
 import { getPotArgs } from './pot-provider';
+import {
+  DownloadProgressTracker,
+  YTDLP_PROGRESS_TEMPLATE,
+  parseYtdlpProgressLine,
+} from './download-progress';
 
 interface JobRuntime {
   job: Job;
@@ -98,7 +104,12 @@ class JobManager {
       trimEnd: request.trimEnd,
       trimRange,
       subtitleLang: request.subtitleLang,
+      estimatedSizeBytes: request.estimatedSizeBytes,
+      durationSeconds: request.durationSeconds,
       status: 'pending',
+      stage: 'queued',
+      stageLabel: 'Menunggu antrean...',
+      isIndeterminate: true,
       progress: 0,
       createdAt: Date.now(),
     };
@@ -203,6 +214,9 @@ class JobManager {
     }
 
     runtime.job.status = 'cancelled';
+    runtime.job.stage = 'cancelled';
+    runtime.job.stageLabel = 'Dibatalkan';
+    runtime.job.isIndeterminate = false;
     runtime.job.errorMessage = 'Pekerjaan dibatalkan oleh pengguna.';
 
     if (runtime.childProcess && !runtime.childProcess.killed) {
@@ -251,10 +265,20 @@ class JobManager {
     this.cleanupPartialFiles(runtime);
     runtime.outputCandidates.clear();
     runtime.job.progress = 0;
+    runtime.job.isIndeterminate = true;
+    runtime.job.downloadedBytes = undefined;
+    runtime.job.totalBytes = undefined;
+    runtime.job.totalIsEstimated = undefined;
     runtime.job.downloadedFormatted = undefined;
     runtime.job.totalFormatted = undefined;
+    runtime.job.speedBytesPerSec = undefined;
     runtime.job.speed = undefined;
+    runtime.job.etaSeconds = undefined;
     runtime.job.eta = undefined;
+    runtime.job.fragmentIndex = undefined;
+    runtime.job.fragmentCount = undefined;
+    runtime.job.streamIndex = undefined;
+    runtime.job.streamTotal = undefined;
   }
 
   private async processQueue() {
@@ -289,16 +313,18 @@ class JobManager {
   private executeDownload(runtime: JobRuntime) {
     const { job } = runtime;
     const config = getConfig();
-
-    job.status = 'downloading';
-    job.progress = 0;
+    const tracker = new DownloadProgressTracker(job);
+    tracker.initJob(job);
 
     const args: string[] = [
       '--newline',
+      '--progress',
+      '--progress-delta',
+      '0.25',
       '--no-playlist',
       '--no-warnings',
       '--progress-template',
-      'DOWNLOAD_PROGRESS:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+      YTDLP_PROGRESS_TEMPLATE,
     ];
 
     if (config.ytdlpNoCheckCertificates) {
@@ -309,9 +335,11 @@ class JobManager {
       args.push('--ffmpeg-location', config.ffmpegPath);
     }
 
-    // Terapkan batas durasi maksimal pada engine juga (bila tidak sedang trim)
+    // Terapkan batas durasi maksimal pada engine juga (bila tidak sedang trim).
+    // Pakai buildDurationMatchFilter: bentuk lama `duration <= X | !duration`
+    // membuat yt-dlp gagal total (lihat komentar di fungsi itu).
     if (config.maxDurationMinutes > 0 && !job.trimStart && !job.trimEnd) {
-      args.push('--match-filter', `duration <= ${config.maxDurationMinutes * 60} | !duration`);
+      args.push('--match-filter', buildDurationMatchFilter(config.maxDurationMinutes));
     }
 
     if (job.youtubeClient === 'android') {
@@ -391,40 +419,17 @@ class JobManager {
     let stderrBuffer = '';
     const stdoutDecoder = new StringDecoder('utf8');
     let stdoutRemainder = '';
+    const stderrDecoder = new StringDecoder('utf8');
+    let stderrRemainder = '';
 
     const handleStdoutLine = (rawLine: string) => {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
 
-      if (trimmed.startsWith('DOWNLOAD_PROGRESS:')) {
-        const parts = trimmed.substring('DOWNLOAD_PROGRESS:'.length).split('|');
-        if (parts.length >= 5) {
-          const rawPercent = parts[0].trim().replace('%', '');
-          const parsedPercent = parseFloat(rawPercent);
-          if (!isNaN(parsedPercent)) {
-            job.progress = Math.min(100, Math.max(0, parsedPercent));
-          }
-
-          const downloaded = parts[1].trim();
-          if (downloaded && downloaded !== 'NA') {
-            job.downloadedFormatted = downloaded;
-          }
-
-          const total = parts[2].trim();
-          if (total && total !== 'NA') {
-            job.totalFormatted = total;
-          }
-
-          const speed = parts[3].trim();
-          if (speed && speed !== 'NA') {
-            job.speed = speed;
-          }
-
-          const eta = parts[4].trim();
-          if (eta && eta !== 'NA') {
-            job.eta = eta;
-          }
-        }
+      const parsedProgress = parseYtdlpProgressLine(trimmed);
+      if (parsedProgress) {
+        tracker.applyYtdlpProgress(job, parsedProgress);
+        return;
       }
 
       const destMatch = trimmed.match(/Destination:\s*(.+)$/i);
@@ -433,15 +438,27 @@ class JobManager {
         runtime.outputCandidates.add(recorded);
       }
 
+      if (trimmed.includes('Writing video subtitles') || trimmed.includes('Writing subtitles')) {
+        tracker.setStage(job, 'downloading_subtitle', 'Mengunduh berkas subtitle...');
+      }
+
       const mergeMatch = trimmed.match(/Merging formats into\s*["']?([^"']+)["']?/i);
       if (mergeMatch && mergeMatch[1]) {
         const recorded = mergeMatch[1].trim();
         runtime.outputCandidates.add(recorded);
-        job.status = 'processing';
+        tracker.setStage(job, 'merging', 'Menggabungkan video & audio ke MP4...', 92);
       }
 
       if (trimmed.includes('[ExtractAudio]')) {
-        job.status = 'processing';
+        tracker.setStage(job, 'converting_audio', 'Mengonversi audio ke MP3...', 84);
+      }
+
+      if (trimmed.includes('[EmbedSubtitle]')) {
+        tracker.setStage(job, 'merging', 'Menyematkan subtitle ke video...', 95);
+      }
+
+      if (trimmed.includes('[Fixup')) {
+        tracker.setStage(job, 'merging', 'Merapikan kontainer media...', 94);
       }
     };
 
@@ -472,7 +489,15 @@ class JobManager {
 
     child.stderr?.on('data', (data: Buffer) => {
       lastActivityAt = Date.now();
-      stderrBuffer += data.toString();
+      const decoded = stderrDecoder.write(data);
+      stderrBuffer += decoded;
+      // FFmpeg mengirim progres trim/ekstraksi via stderr dengan pemisah \r maupun \n
+      const combined = stderrRemainder + decoded;
+      const lines = combined.split(/[\r\n]+/);
+      stderrRemainder = /[\r\n]$/.test(combined) ? '' : lines.pop() || '';
+      for (const line of lines) {
+        tracker.applyFfmpegStderrLine(job, line);
+      }
     });
 
     child.on('close', async (code) => {
@@ -480,6 +505,11 @@ class JobManager {
       const trailing = stdoutRemainder + stdoutDecoder.end();
       if (trailing.trim()) {
         handleStdoutLine(trailing);
+      }
+      const trailingErr = stderrRemainder + stderrDecoder.end();
+      if (trailingErr.trim()) {
+        stderrBuffer += trailingErr;
+        tracker.applyFfmpegStderrLine(job, trailingErr);
       }
 
       if ((job.status as JobStatus) === 'cancelled') {
@@ -490,6 +520,9 @@ class JobManager {
 
       if (stallTimedOut) {
         job.status = 'failed';
+        job.stage = 'failed';
+        job.stageLabel = 'Unduhan terhenti (timeout)';
+        job.isIndeterminate = false;
         job.errorMessage = 'Unduhan macet (tidak ada progres selama 10 menit) dan dihentikan. Coba lagi nanti.';
         this.cleanupPartialFiles(runtime);
         this.processQueue();
@@ -501,9 +534,9 @@ class JobManager {
 
         if (finalFile && fs.existsSync(finalFile)) {
           if ((job.trimStart || job.trimEnd) && config.ffmpegPath && job.type === 'video') {
-            job.status = 'processing';
+            tracker.setStage(job, 'syncing_trim', 'Menyelaraskan sinkronisasi audio-video...', 92);
             try {
-              finalFile = await this.resyncAudioVideoIfNecessary(runtime, config.ffmpegPath, finalFile);
+              finalFile = await this.resyncAudioVideoIfNecessary(runtime, config.ffmpegPath, finalFile, tracker);
             } catch {
               // Gunakan file asli jika sinkronisasi sekunder gagal
             }
@@ -522,12 +555,22 @@ class JobManager {
 
           const stats = fs.statSync(finalFile);
           job.status = 'completed';
+          job.stage = 'completed';
+          job.stageLabel = 'Selesai';
+          job.isIndeterminate = false;
           job.progress = 100;
           job.completedAt = Date.now();
           job.outputFilepath = finalFile;
           job.outputFilename = path.basename(finalFile);
           job.outputSize = stats.size;
           job.outputSizeFormatted = formatBytes(stats.size);
+          job.downloadedBytes = stats.size;
+          job.totalBytes = stats.size;
+          job.downloadedFormatted = job.outputSizeFormatted;
+          job.totalFormatted = job.outputSizeFormatted;
+          job.totalIsEstimated = false;
+          job.speed = undefined;
+          job.eta = undefined;
           job.fileExists = true;
 
           if (job.subtitleLang && job.subtitleLang !== 'none') {
@@ -586,6 +629,9 @@ class JobManager {
         }
 
         job.status = 'failed';
+        job.stage = 'failed';
+        job.stageLabel = 'Gagal mengunduh';
+        job.isIndeterminate = false;
         job.errorMessage = translateErrorMessage(stderrBuffer || `Proses unduhan keluar dengan kode error ${code}.`);
         this.cleanupPartialFiles(runtime);
       }
@@ -597,6 +643,9 @@ class JobManager {
       clearInterval(stallTimer);
       if (job.status !== 'cancelled') {
         job.status = 'failed';
+        job.stage = 'failed';
+        job.stageLabel = 'Kesalahan sistem';
+        job.isIndeterminate = false;
         job.errorMessage = `Kesalahan sistem proses: ${err.message}`;
         this.cleanupPartialFiles(runtime);
         this.processQueue();
@@ -717,7 +766,8 @@ class JobManager {
   private async resyncAudioVideoIfNecessary(
     runtime: JobRuntime,
     ffmpegPath: string,
-    filePath: string
+    filePath: string,
+    tracker?: DownloadProgressTracker
   ): Promise<string> {
     return new Promise((resolve) => {
       const ext = path.extname(filePath);
@@ -743,8 +793,16 @@ class JobManager {
         syncedPath,
       ];
 
-      const proc = spawn(ffmpegPath, ffmpegArgs, { shell: false });
+      const proc = spawn(ffmpegPath, ffmpegArgs, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
       runtime.childProcess = proc;
+
+      if (tracker) {
+        proc.stderr?.on('data', (chunk: Buffer) => {
+          for (const line of chunk.toString().split(/[\r\n]+/)) {
+            tracker.applyFfmpegStderrLine(runtime.job, line);
+          }
+        });
+      }
 
       proc.on('close', (procCode) => {
         if ((runtime.job.status as JobStatus) === 'cancelled') {

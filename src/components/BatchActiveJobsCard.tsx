@@ -38,6 +38,17 @@ export default function BatchActiveJobsCard({
   const inProgressCount = jobs.filter(
     (j) => j.status === 'pending' || j.status === 'downloading' || j.status === 'processing'
   ).length;
+  const overallBatchProgress =
+    jobs.length > 0
+      ? Math.round(
+          jobs.reduce((acc, j) => {
+            if (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled') {
+              return acc + 100;
+            }
+            return acc + Math.min(100, Math.max(0, j.progress || 0));
+          }, 0) / jobs.length
+        )
+      : 0;
 
   const handleShare = async (job: Job) => {
     if (typeof window === 'undefined') return;
@@ -84,7 +95,7 @@ export default function BatchActiveJobsCard({
 
         <div className="flex items-center gap-2">
           <span className="rounded bg-obsidian-lowest px-2.5 py-1 text-xs font-mono font-medium text-violet-accent border border-obsidian-border">
-            Selesai: {completedCount} / {jobs.length}
+            Selesai: {completedCount} / {jobs.length} ({overallBatchProgress}%)
           </span>
           <button
             type="button"
@@ -95,6 +106,16 @@ export default function BatchActiveJobsCard({
           </button>
         </div>
       </div>
+
+      {/* Bar Kemajuan Keseluruhan Batch */}
+      {inProgressCount > 0 && (
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-lowest border border-obsidian-border">
+          <div
+            className="relative h-full overflow-hidden rounded-full bg-gradient-to-r from-violet-accent to-violet-hover transition-[width] duration-500 ease-out drovio-progress-shimmer"
+            style={{ width: `${Math.max(3, overallBatchProgress)}%` }}
+          />
+        </div>
+      )}
 
       {/* Daftar Item Unduhan Batch */}
       <div className="divide-y divide-obsidian-border/50 space-y-3 pt-1">
@@ -190,23 +211,59 @@ export default function BatchActiveJobsCard({
               </div>
 
               {/* Progress Bar jika sedang aktif */}
-              {isActive && (
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-[11px] font-mono">
-                    <span className="text-obsidian-faint">
-                      {job.speed ? `${job.speed} · ` : ''}
-                      {job.downloadedFormatted ? `${job.downloadedFormatted} / ${job.totalFormatted || ''}` : ''}
-                    </span>
-                    <span className="font-semibold text-violet-accent">{job.progress.toFixed(0)}%</span>
+              {isActive && (() => {
+                const isConnecting =
+                  job.status === 'pending' ||
+                  (Boolean(job.isIndeterminate) && job.status === 'downloading' && job.progress <= 5);
+                const isProcessing = job.status === 'processing';
+                const clamped = Math.min(100, Math.max(0, job.progress || 0));
+                const sizeText =
+                  job.downloadedFormatted && job.totalFormatted
+                    ? `${job.downloadedFormatted} / ${job.totalFormatted}`
+                    : job.downloadedFormatted
+                    ? job.downloadedFormatted
+                    : job.totalFormatted
+                    ? `0 B / ${job.totalFormatted}`
+                    : '';
+                const metaParts = [
+                  job.stageLabel,
+                  sizeText,
+                  job.speed,
+                  job.eta ? `Sisa ${job.eta}` : '',
+                  job.fragmentCount && job.fragmentIndex
+                    ? `Segmen ${job.fragmentIndex}/${job.fragmentCount}`
+                    : '',
+                ].filter(Boolean);
+
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="text-obsidian-faint truncate">
+                        {metaParts.length > 0 ? metaParts.join(' · ') : 'Menyiapkan antrean...'}
+                      </span>
+                      <span className="font-semibold text-violet-accent shrink-0">
+                        {isConnecting
+                          ? '...'
+                          : `${clamped.toFixed(clamped >= 99.5 || clamped === 0 ? 0 : 1)}%`}
+                      </span>
+                    </div>
+                    <div className="relative h-2 w-full overflow-hidden rounded-full bg-obsidian-lowest border border-obsidian-border">
+                      {isConnecting ? (
+                        <div className="h-full rounded-full bg-gradient-to-r from-violet-accent/60 via-violet-accent to-violet-hover drovio-progress-indeterminate" />
+                      ) : (
+                        <div
+                          className={`relative h-full overflow-hidden rounded-full transition-[width] duration-500 ease-out ${
+                            isProcessing
+                              ? 'bg-gradient-to-r from-violet-accent to-emerald-accent drovio-progress-stripes'
+                              : 'bg-gradient-to-r from-violet-accent to-violet-hover drovio-progress-shimmer'
+                          }`}
+                          style={{ width: `${Math.max(4, clamped)}%` }}
+                        />
+                      )}
+                    </div>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-lowest border border-obsidian-border">
-                    <div
-                      className="h-full bg-violet-accent transition-all duration-300"
-                      style={{ width: `${Math.max(2, job.progress)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Error message jika gagal */}
               {isFailed && job.errorMessage && (

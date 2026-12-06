@@ -18,7 +18,9 @@ export interface QualityOption {
   format: 'mp4' | 'mp3';
   type: 'video' | 'audio';
   description?: string;
+  sizeBytes?: number;
   sizeFormatted?: string;
+  sizeIsExact?: boolean;
 }
 
 export interface SubtitleOption {
@@ -55,6 +57,21 @@ export type JobStatus =
   | 'failed'
   | 'cancelled';
 
+export type JobStage =
+  | 'queued'
+  | 'preparing'
+  | 'downloading_video'
+  | 'downloading_audio'
+  | 'downloading_media'
+  | 'downloading_subtitle'
+  | 'trimming'
+  | 'merging'
+  | 'converting_audio'
+  | 'syncing_trim'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
 export interface DownloadRequest {
   url: string;
   type: 'video' | 'audio';
@@ -63,6 +80,8 @@ export interface DownloadRequest {
   trimEnd?: string; // misal "00:03:45"
   subtitleLang?: string; // misal "id", "en", "none"
   youtubeClient?: 'android'; // hanya 'android' yang diizinkan; diisi dari preview fallback
+  estimatedSizeBytes?: number; // estimasi ukuran dari preview (sudah disesuaikan jika trim)
+  durationSeconds?: number; // durasi total media dari preview untuk progres trim/konversi
 }
 
 export interface Job {
@@ -83,13 +102,26 @@ export interface Job {
   trimRange?: string;
   subtitleLang?: string;
   status: JobStatus;
-  progress: number; // 0 - 100
+  stage?: JobStage;
+  stageLabel?: string;
+  isIndeterminate?: boolean;
+  progress: number; // 0 - 100 (monoton halus)
   downloadedBytes?: number;
   totalBytes?: number;
+  totalIsEstimated?: boolean;
+  estimatedSizeBytes?: number;
+  durationSeconds?: number;
   downloadedFormatted?: string;
   totalFormatted?: string;
+  speedBytesPerSec?: number;
   speed?: string;
+  etaSeconds?: number;
   eta?: string;
+  fragmentIndex?: number;
+  fragmentCount?: number;
+  streamIndex?: number;
+  streamTotal?: number;
+  startedAt?: number;
   outputFilename?: string;
   outputFilepath?: string;
   outputSize?: number;

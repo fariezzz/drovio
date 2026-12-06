@@ -41,6 +41,8 @@ interface UrlInputSectionProps {
       title: string;
       thumbnail?: string;
       youtubeClient?: 'android';
+      estimatedSizeBytes?: number;
+      durationSeconds?: number;
     }>
   ) => void;
   isBatchDownloading?: boolean;
@@ -205,14 +207,20 @@ export default function UrlInputSection({
   // Mulai unduhan batch
   const handleStartBatchDownload = () => {
     if (batchItems.length === 0 || !onBatchDownload) return;
-    const payload = batchItems.map((it) => ({
-      url: it.url,
-      type: it.type,
-      qualityId: it.qualityId,
-      title: it.title,
-      thumbnail: it.thumbnail,
-      youtubeClient: it.preview.youtubeFallback ? ('android' as const) : undefined,
-    }));
+    const payload = batchItems.map((it) => {
+      const opts = it.type === 'video' ? it.preview.videoQualities : it.preview.audioQualities;
+      const selectedOpt = opts.find((o) => o.id === it.qualityId);
+      return {
+        url: it.url,
+        type: it.type,
+        qualityId: it.qualityId,
+        title: it.title,
+        thumbnail: it.thumbnail,
+        youtubeClient: it.preview.youtubeFallback ? ('android' as const) : undefined,
+        estimatedSizeBytes: selectedOpt?.sizeBytes,
+        durationSeconds: it.preview.duration,
+      };
+    });
     onBatchDownload(payload);
     // Bersihkan batch items setelah disubmit
     setBatchItems([]);

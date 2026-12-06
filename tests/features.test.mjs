@@ -10,6 +10,7 @@ import {
 } from '../src/lib/converter/service.ts';
 import {
   fitsResolutionCap,
+  buildDurationMatchFilter,
   buildVideoFormatSelector,
   estimateOptionSize,
 } from '../src/lib/media-service.ts';
@@ -96,6 +97,15 @@ test('Resolusi Video Vertikal 9:16 (Shorts/Reels) vs 4K vs Direct MP4 (Fix Bug P
   const bestSel = buildVideoFormatSelector('best');
   assert.ok(bestSel.includes('[aspect_ratio<1][width<=1080]'));
   assert.ok(bestSel.includes('[height<=?1080]'));
+
+  // Regresi 2026-12-06: filter durasi yt-dlp TIDAK boleh mengandung `|`,
+  // karena --match-filter tidak punya operator OR; `duration <= 10800 |
+  // !duration` dibaca sebagai satu nilai string dan membuat semua unduhan
+  // video gagal dengan "'<=' not supported between instances of 'int'
+  // and 'str'". Bentuk `<=?` lolos kalau durasi tidak diketahui.
+  assert.equal(buildDurationMatchFilter(180), 'duration <=? 10800');
+  assert.ok(!buildDurationMatchFilter(180).includes('|'));
+  assert.equal(buildDurationMatchFilter(30), 'duration <=? 1800');
 
   // Estimasi ukuran pada Instagram Reel 1080x1920 harus membaca stream 1080x1920 (bukan jatuh ke stream terkecil)
   const reelInfo = {

@@ -50,6 +50,24 @@ export function fitsResolutionCap(
 // Bangun selector format yt-dlp yang mendukung video lanskap maupun potret (Shorts/Reels/TikTok)
 // sekaligus membatasi video 4K ke 1080p pada pilihan 'best' dan tetap mengizinkan direct .mp4
 // yang tidak memiliki metadata dimensi (height=None).
+// Batas durasi maksimal untuk argumen --match-filter yt-dlp.
+// Perbaikan 2026-12-06: sebelumnya filter ditulis
+// `duration <= 10800 | !duration`, dengan maksud "atau durasi tidak
+// diketahui". Ternyata --match-filter yt-dlp TIDAK punya operator OR `|`
+// (di dalamnya `&` berarti AND, dan antar --match-filter berarti OR).
+// Akibatnya seluruh `10800 | !duration` dibaca sebagai SATU nilai
+// perbandingan berupa string, lalu yt-dlp mengevaluasi
+// `276 <= "10800 | !duration"` dan gagal dengan
+// "'<=' not supported between instances of 'int' and 'str'" — semua
+// unduhan video gagal sejak commit hardening. Bentuk yang benar adalah
+// `duration <=? 10800`: tanda `?` tepat setelah operator adalah
+// operator none-inclusive bawaan yt-dlp, jadi filter lolos kalau
+// durasi tidak diketahui (misal live stream), dan tetap menolak kalau
+// durasi melebihi batas.
+export function buildDurationMatchFilter(maxDurationMinutes: number): string {
+  return `duration <=? ${maxDurationMinutes * 60}`;
+}
+
 export function buildVideoFormatSelector(qualityId: string): string {
   if (qualityId === '1080p') {
     return 'bv*[aspect_ratio<1][width<=1080]+ba/bv*[height<=1080]+ba/b[aspect_ratio<1][width<=1080]/b[height<=1080]';
@@ -99,6 +117,18 @@ export function translateErrorMessage(rawError: string): string {
   }
   if (lower.includes('login required') || lower.includes('sign in to confirm')) {
     return 'Konten memerlukan login atau verifikasi usia dari platform sumber.';
+  }
+  // Perbaikan 2026-11-23 (ditulis ulang 2026-12-06 setelah discard+pull):
+  // pembatasan wilayah (geo-block) harus dibedakan dari video yang
+  // dihapus, karena pesannya beda total. Sebelumnya kalimat 'not
+  // available in your country' jatuh ke cabang 'not available' di
+  // bawah dan dilaporkan seolah video sudah dihapus, padahal videonya
+  // ada, hanya tidak diizinkan di negara tempat server Drovio berada
+  // (Amerika Serikat, IP egress Fastly New York). Video 0w5uKXoc3H0
+  // contohnya: tersedia di Indonesia dan Asia Tenggara lain, tidak
+  // di Amerika Serikat.
+  if (lower.includes('not available in your country') || lower.includes('not made this video available')) {
+    return 'Video ini dibatasi wilayah oleh pengunggahnya dan tidak tersedia di negara tempat server Drovio berada (Amerika Serikat). Videonya tersedia di Indonesia dan sejumlah negara Asia Tenggara lain, jadi unduh dari perangkat di Indonesia, atau pakai Virtual Private Network (VPN)/proxy dengan lokasi di negara yang diizinkan.';
   }
   if (lower.includes('video unavailable') || lower.includes('not available')) {
     return 'Media tidak tersedia atau telah dihapus oleh pengunggah.';
@@ -236,28 +266,49 @@ export async function checkSystemHealth(
   };
 }
 
-// Perkirakan ukuran berkas untuk setiap pilihan kualitas
-export function estimateOptionSize(
+export interface EstimatedSizeResult {
+  bytes?: number;
+  formatted?: string;
+  isExact?: boolean;
+}
+
+// Perkirakan ukuran berkas (dalam byte dan string terformat) untuk setiap pilihan kualitas
+export function estimateOptionSizeDetails(
   optionId: string,
   type: 'video' | 'audio',
   info: any
-): string | undefined {
+): EstimatedSizeResult {
   const formats: any[] = Array.isArray(info?.formats) ? info.formats : [];
   const duration: number | undefined =
     typeof info?.duration === 'number' && info.duration > 0 ? info.duration : undefined;
 
   // 1. Cari ukuran audio yang dipakai unduhan (ba = audio-only terakhir di daftar)
   let bestAudioBytes = 0;
+  let audioIsExact = false;
   const audioOnlyFormats = formats.filter(
     (f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none')
   );
   if (audioOnlyFormats.length > 0) {
     const bestAudio = audioOnlyFormats[audioOnlyFormats.length - 1];
-    const size = bestAudio.filesize || bestAudio.filesize_approx;
-    if (typeof size === 'number' && size > 0) {
-      bestAudioBytes = size;
-    } else if (typeof bestAudio.abr === 'number' && duration) {
-      bestAudioBytes = Math.round(((bestAudio.abr * 1000) / 8) * duration);
+    const directSize = bestAudio.filesize || bestAudio.filesize_approx;
+    if (typeof directSize === 'number' && directSize > 0) {
+      bestAudioBytes = directSize;
+      audioIsExact = typeof bestAudio.filesize === 'number' && bestAudio.filesize > 0;
+    } else {
+      // Fallback ke format audio terakhir yang punya ukuran terukur sebelum estimasi bitrate
+      const exactAudioPool = audioOnlyFormats.filter(
+        (f) => typeof (f.filesize || f.filesize_approx) === 'number' && (f.filesize || f.filesize_approx) > 0
+      );
+      if (exactAudioPool.length > 0) {
+        const pickedAudio = exactAudioPool[exactAudioPool.length - 1];
+        bestAudioBytes = pickedAudio.filesize || pickedAudio.filesize_approx;
+        audioIsExact = typeof pickedAudio.filesize === 'number' && pickedAudio.filesize > 0;
+      } else {
+        const audioBitrate = bestAudio.abr || bestAudio.tbr;
+        if (typeof audioBitrate === 'number' && audioBitrate > 0 && duration) {
+          bestAudioBytes = Math.round(((audioBitrate * 1000) / 8) * duration);
+        }
+      }
     }
   }
 
@@ -272,12 +323,12 @@ export function estimateOptionSize(
     const kbps = bitrateMap[optionId] || 192;
     if (duration) {
       const estimatedBytes = Math.round(((kbps * 1000) / 8) * duration);
-      return `~${formatBytes(estimatedBytes)}`;
+      return { bytes: estimatedBytes, formatted: `~${formatBytes(estimatedBytes)}`, isExact: false };
     }
     if (bestAudioBytes > 0) {
-      return `~${formatBytes(bestAudioBytes)}`;
+      return { bytes: bestAudioBytes, formatted: `~${formatBytes(bestAudioBytes)}`, isExact: audioIsExact };
     }
-    return undefined;
+    return {};
   }
 
   // Jika tipe VIDEO (MP4) — batas sisi pendek selaras dengan buildVideoFormatSelector
@@ -328,6 +379,7 @@ export function estimateOptionSize(
 
   if (candidateVideo) {
     let videoBytes = candidateVideo.filesize || candidateVideo.filesize_approx;
+    const videoIsExact = typeof candidateVideo.filesize === 'number' && candidateVideo.filesize > 0;
     if (!videoBytes && (candidateVideo.vbr || candidateVideo.tbr) && duration) {
       const br = candidateVideo.vbr || candidateVideo.tbr;
       videoBytes = Math.round(((br * 1000) / 8) * duration);
@@ -338,7 +390,12 @@ export function estimateOptionSize(
       const totalEstimated = hasAudio
         ? videoBytes
         : videoBytes + (bestAudioBytes || (duration ? Math.round(((128 * 1000) / 8) * duration) : 0));
-      return `~${formatBytes(totalEstimated)}`;
+      const isExact = hasAudio ? videoIsExact : videoIsExact && audioIsExact;
+      return {
+        bytes: totalEstimated,
+        formatted: `~${formatBytes(totalEstimated)}`,
+        isExact,
+      };
     }
   }
 
@@ -346,7 +403,11 @@ export function estimateOptionSize(
   const singleFileSize = info?.filesize || info?.filesize_approx;
   if (typeof singleFileSize === 'number' && singleFileSize > 0) {
     if (optionId === 'best' || optionId === '1080p') {
-      return formatBytes(singleFileSize);
+      return {
+        bytes: singleFileSize,
+        formatted: formatBytes(singleFileSize),
+        isExact: typeof info?.filesize === 'number',
+      };
     }
   }
 
@@ -360,10 +421,18 @@ export function estimateOptionSize(
     };
     const kbps = defaultBitrateMap[optionId] || 2500;
     const est = Math.round((((kbps + 128) * 1000) / 8) * duration);
-    return `~${formatBytes(est)}`;
+    return { bytes: est, formatted: `~${formatBytes(est)}`, isExact: false };
   }
 
-  return undefined;
+  return {};
+}
+
+export function estimateOptionSize(
+  optionId: string,
+  type: 'video' | 'audio',
+  info: any
+): string | undefined {
+  return estimateOptionSizeDetails(optionId, type, info).formatted;
 }
 
 // Ekstraksi metadata media tanpa mengunduh file
@@ -506,77 +575,91 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           );
         }
 
+        const buildQualityOpt = (
+          id: string,
+          label: string,
+          type: 'video' | 'audio',
+          format: 'mp4' | 'mp3',
+          description: string,
+          resolution?: string
+        ): QualityOption => {
+          const est = estimateOptionSizeDetails(id, type, info);
+          return {
+            id,
+            label,
+            resolution,
+            format,
+            type,
+            description,
+            sizeBytes: est.bytes,
+            sizeFormatted: est.formatted,
+            sizeIsExact: est.isExact,
+          };
+        };
+
         const videoQualities: QualityOption[] = [
-          {
-            id: 'best',
-            label: 'Kualitas Terbaik (Otomatis)',
-            format: 'mp4',
-            type: 'video',
-            description: 'Kualitas terbaik hingga 1080p dengan audio terbaik yang tersedia.',
-            sizeFormatted: estimateOptionSize('best', 'video', info),
-          },
-          {
-            id: '1080p',
-            label: '1080p Full HD',
-            resolution: '1080p',
-            format: 'mp4',
-            type: 'video',
-            description: 'Kualitas Full HD sangat jernih dan tajam.',
-            sizeFormatted: estimateOptionSize('1080p', 'video', info),
-          },
-          {
-            id: '720p',
-            label: '720p HD',
-            resolution: '720p',
-            format: 'mp4',
-            type: 'video',
-            description: 'Ukuran berkas seimbang dengan kualitas HD jernih.',
-            sizeFormatted: estimateOptionSize('720p', 'video', info),
-          },
-          {
-            id: '480p',
-            label: '480p SD',
-            resolution: '480p',
-            format: 'mp4',
-            type: 'video',
-            description: 'Ukuran paling ringkas dan hemat kuota.',
-            sizeFormatted: estimateOptionSize('480p', 'video', info),
-          },
+          buildQualityOpt(
+            'best',
+            'Kualitas Terbaik (Otomatis)',
+            'video',
+            'mp4',
+            'Kualitas terbaik hingga 1080p dengan audio terbaik yang tersedia.'
+          ),
+          buildQualityOpt(
+            '1080p',
+            '1080p Full HD',
+            'video',
+            'mp4',
+            'Kualitas Full HD sangat jernih dan tajam.',
+            '1080p'
+          ),
+          buildQualityOpt(
+            '720p',
+            '720p HD',
+            'video',
+            'mp4',
+            'Ukuran berkas seimbang dengan kualitas HD jernih.',
+            '720p'
+          ),
+          buildQualityOpt(
+            '480p',
+            '480p SD',
+            'video',
+            'mp4',
+            'Ukuran paling ringkas dan hemat kuota.',
+            '480p'
+          ),
         ];
 
         const audioQualities: QualityOption[] = [
-          {
-            id: 'mp3-best',
-            label: 'MP3 Terbaik (~320 kbps)',
-            format: 'mp3',
-            type: 'audio',
-            description: 'Kualitas suara paling jernih dan detail.',
-            sizeFormatted: estimateOptionSize('mp3-best', 'audio', info),
-          },
-          {
-            id: 'mp3-256',
-            label: 'MP3 256 kbps',
-            format: 'mp3',
-            type: 'audio',
-            description: 'Kualitas audio sangat jernih standar studio.',
-            sizeFormatted: estimateOptionSize('mp3-256', 'audio', info),
-          },
-          {
-            id: 'mp3-192',
-            label: 'MP3 192 kbps',
-            format: 'mp3',
-            type: 'audio',
-            description: 'Kualitas audio seimbang dan cepat disimpan.',
-            sizeFormatted: estimateOptionSize('mp3-192', 'audio', info),
-          },
-          {
-            id: 'mp3-128',
-            label: 'MP3 128 kbps',
-            format: 'mp3',
-            type: 'audio',
-            description: 'Ukuran paling ringan dan hemat ruang.',
-            sizeFormatted: estimateOptionSize('mp3-128', 'audio', info),
-          },
+          buildQualityOpt(
+            'mp3-best',
+            'MP3 Terbaik (~320 kbps)',
+            'audio',
+            'mp3',
+            'Kualitas suara paling jernih dan detail.'
+          ),
+          buildQualityOpt(
+            'mp3-256',
+            'MP3 256 kbps',
+            'audio',
+            'mp3',
+            'Kualitas audio sangat jernih standar studio.'
+          ),
+          buildQualityOpt(
+            'mp3-192',
+            'MP3 192 kbps',
+            'audio',
+            'mp3',
+            'Kualitas audio seimbang dan cepat disimpan.'
+          ),
+          buildQualityOpt(
+            'mp3-128',
+            'MP3 128 kbps',
+            'audio',
+            'mp3',
+            'Ukuran paling ringan dan hemat ruang.'
+          ),
         ];
 
         let thumbnail = info.thumbnail;
@@ -629,6 +712,7 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
           directStreamUrl = safeUrl;
         }
 
+        const androidBestEst = estimateOptionSizeDetails('best', 'video', info);
         const effectiveVideoQualities = useAndroid
           ? [
               {
@@ -638,7 +722,9 @@ async function inspectMediaAttempt(rawUrl: string, useAndroid: boolean): Promise
                 format: 'mp4' as const,
                 type: 'video' as const,
                 description: 'Kualitas standar, ukuran ringkas.',
-                sizeFormatted: estimateOptionSize('best', 'video', info),
+                sizeBytes: androidBestEst.bytes,
+                sizeFormatted: androidBestEst.formatted,
+                sizeIsExact: androidBestEst.isExact,
               },
             ]
           : videoQualities;

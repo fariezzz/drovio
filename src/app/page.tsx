@@ -71,7 +71,7 @@ export default function HomePage() {
     fetchRecentJobs();
   }, [fetchRecentJobs]);
 
-  // Polling status untuk semua pekerjaan yang sedang aktif setiap 800ms
+  // Polling status untuk semua pekerjaan yang sedang aktif setiap 500ms agar progres halus
   const hasRunningJobs = activeJobs.some(isJobRunning);
 
   useEffect(() => {
@@ -89,7 +89,7 @@ export default function HomePage() {
       } catch {
         // Abaikan
       }
-    }, 800);
+    }, 500);
 
     return () => clearInterval(interval);
   }, [hasRunningJobs]);
@@ -133,6 +133,8 @@ export default function HomePage() {
       trimEnd?: string;
       subtitleLang?: string;
       youtubeClient?: 'android';
+      estimatedSizeBytes?: number;
+      durationSeconds?: number;
     }
   ) => {
     if (!preview) return;
@@ -152,6 +154,8 @@ export default function HomePage() {
           trimEnd: options?.trimEnd,
           subtitleLang: options?.subtitleLang,
           youtubeClient: options?.youtubeClient,
+          estimatedSizeBytes: options?.estimatedSizeBytes,
+          durationSeconds: options?.durationSeconds,
         }),
       });
 
@@ -184,6 +188,8 @@ export default function HomePage() {
       title: string;
       thumbnail?: string;
       youtubeClient?: 'android';
+      estimatedSizeBytes?: number;
+      durationSeconds?: number;
     }>
   ) => {
     if (items.length === 0) return;

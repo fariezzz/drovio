@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Download,
   AlertCircle,
@@ -13,6 +13,11 @@ import {
   Scissors,
   Subtitles,
   Check,
+  Loader2,
+  Gauge,
+  Clock,
+  HardDrive,
+  Timer,
 } from 'lucide-react';
 import { Job } from '@/lib/types';
 
@@ -20,6 +25,15 @@ interface ActiveJobCardProps {
   job: Job;
   onCancelJob: (id: string) => void | Promise<boolean | void>;
   onDismiss: () => void;
+}
+
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
 export default function ActiveJobCard({
@@ -30,10 +44,24 @@ export default function ActiveJobCard({
   const [showConfirmCancel, setShowConfirmCancel] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  React.useEffect(() => {
+  const isCompleted = job.status === 'completed';
+  const isFailed = job.status === 'failed';
+  const isCancelled = job.status === 'cancelled';
+  const isActive =
+    job.status === 'pending' || job.status === 'downloading' || job.status === 'processing';
+
+  useEffect(() => {
     setIsCancelling(false);
   }, [job.id, job.status]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isActive, job.id]);
 
   const handleShare = async () => {
     if (typeof window === 'undefined') return;
@@ -48,9 +76,7 @@ export default function ActiveJobCard({
           url: downloadUrl,
         });
         return;
-      } catch {
-        // Abaikan jika dibatalkan pengguna
-      }
+      } catch {}
     }
 
     try {
@@ -70,12 +96,6 @@ export default function ActiveJobCard({
     }
   };
 
-  const isCompleted = job.status === 'completed';
-  const isFailed = job.status === 'failed';
-  const isCancelled = job.status === 'cancelled';
-  const isActive = job.status === 'pending' || job.status === 'downloading' || job.status === 'processing';
-
-  // Badge Status yang ramah publik
   const getStatusBadge = () => {
     switch (job.status) {
       case 'pending':
@@ -88,7 +108,7 @@ export default function ActiveJobCard({
       case 'downloading':
         return (
           <span className="inline-flex items-center gap-1.5 rounded bg-violet-muted px-2.5 py-0.5 text-xs font-medium text-violet-accent border border-violet-accent/30">
-            <span className="h-1.5 w-1.5 rounded-full bg-violet-accent animate-pulse" />
+            <Loader2 className="h-3 w-3 animate-spin text-violet-accent" />
             Sedang Mengunduh
           </span>
         );
@@ -123,7 +143,54 @@ export default function ActiveJobCard({
     }
   };
 
-  // Bersihkan nama file dari token internal jika ada
+  const activeStepIndex =
+    job.status === 'pending' || job.stage === 'queued' || job.stage === 'preparing'
+      ? 0
+      : job.status === 'processing' ||
+        job.stage === 'merging' ||
+        job.stage === 'converting_audio' ||
+        job.stage === 'syncing_trim'
+      ? 2
+      : 1;
+
+  const isConnectingIndeterminate =
+    job.status === 'pending' ||
+    (Boolean(job.isIndeterminate) && job.status === 'downloading' && job.progress <= 5);
+  const isProcessingStriped = job.status === 'processing';
+  const clampedProgress = Math.min(100, Math.max(0, job.progress || 0));
+
+  const sizeDisplay = (() => {
+    if (job.downloadedFormatted && job.totalFormatted) {
+      return `${job.downloadedFormatted} / ${job.totalFormatted}`;
+    }
+    if (job.downloadedFormatted) {
+      return job.downloadedFormatted;
+    }
+    if (job.totalFormatted) {
+      return `0 B / ${job.totalFormatted}`;
+    }
+    return isConnectingIndeterminate ? 'Menghubungkan...' : 'Menghitung...';
+  })();
+
+  const speedDisplay =
+    job.speed || (isProcessingStriped ? 'Proses lokal FFmpeg' : 'Menghitung...');
+  const etaDisplay =
+    job.eta ||
+    (isProcessingStriped
+      ? 'Hampir selesai...'
+      : isConnectingIndeterminate
+      ? 'Menyiapkan...'
+      : 'Menghitung...');
+  const elapsedDisplay = formatElapsed(nowMs - (job.startedAt || job.createdAt));
+
+  const stageDescription =
+    job.stageLabel ||
+    (job.status === 'pending'
+      ? 'Menunggu antrean...'
+      : job.status === 'processing'
+      ? 'Memproses berkas akhir...'
+      : 'Sedang mengunduh media...');
+
   const cleanFilename = job.outputFilename
     ? job.outputFilename.replace(/\s*\[job_[^\]]+\]/g, '')
     : job.title;
@@ -138,7 +205,7 @@ export default function ActiveJobCard({
         <div>{getStatusBadge()}</div>
       </div>
 
-        {/* Informasi Judul */}
+      {/* Informasi Judul */}
       <div>
         <h4 className="text-sm font-semibold text-white line-clamp-1">{job.title}</h4>
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-obsidian-muted">
@@ -164,40 +231,116 @@ export default function ActiveJobCard({
 
       {/* Status: Sedang Aktif */}
       {isActive && (
-        <div className="space-y-3 pt-1">
+        <div className="space-y-3.5 pt-1">
+          {/* Indikator Tahapan Ringkas */}
+          <div className="flex items-center gap-1.5 text-[11px]">
+            {['Siapkan', 'Unduh', 'Finalisasi'].map((stepName, idx) => {
+              const isDone = idx < activeStepIndex;
+              const isCurrent = idx === activeStepIndex;
+              return (
+                <React.Fragment key={stepName}>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border font-medium transition-colors ${
+                      isDone
+                        ? 'border-emerald-accent/30 bg-emerald-muted text-emerald-accent'
+                        : isCurrent
+                        ? 'border-violet-accent/40 bg-violet-muted text-violet-accent'
+                        : 'border-obsidian-border bg-obsidian-lowest text-obsidian-faint'
+                    }`}
+                  >
+                    {isDone ? (
+                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                    ) : isCurrent ? (
+                      <span className="h-1.5 w-1.5 rounded-full bg-violet-accent animate-pulse" />
+                    ) : (
+                      <span className="h-1.5 w-1.5 rounded-full bg-obsidian-faint/50" />
+                    )}
+                    {stepName}
+                  </span>
+                  {idx < 2 && <span className="h-px flex-1 bg-obsidian-border/70 max-w-[32px]" />}
+                </React.Fragment>
+              );
+            })}
+          </div>
+
           {/* Progress Bar Container */}
-          <div className="space-y-1.5">
-            <div className="flex justify-between text-xs">
-              <span className="text-obsidian-muted">Kemajuan:</span>
-              <span className="font-semibold text-violet-accent">{job.progress.toFixed(0)}%</span>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-obsidian-muted truncate">{stageDescription}</span>
+                {job.fragmentCount && job.fragmentIndex ? (
+                  <span className="shrink-0 rounded bg-obsidian-lowest px-1.5 py-0.5 font-mono text-[10px] text-obsidian-muted border border-obsidian-border">
+                    Segmen {job.fragmentIndex}/{job.fragmentCount}
+                  </span>
+                ) : null}
+              </div>
+              <span className="font-mono font-semibold text-violet-accent shrink-0">
+                {isConnectingIndeterminate
+                  ? 'Menghubungkan...'
+                  : `${clampedProgress.toFixed(clampedProgress >= 99.5 || clampedProgress === 0 ? 0 : 1)}%`}
+              </span>
             </div>
 
-            <div className="h-2 w-full overflow-hidden rounded-full bg-obsidian-lowest border border-obsidian-border">
-              <div
-                className="h-full bg-violet-accent transition-all duration-300 ease-out"
-                style={{ width: `${Math.max(2, job.progress)}%` }}
-              />
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-obsidian-lowest border border-obsidian-border">
+              {isConnectingIndeterminate ? (
+                <div className="h-full rounded-full bg-gradient-to-r from-violet-accent/60 via-violet-accent to-violet-hover drovio-progress-indeterminate" />
+              ) : (
+                <div
+                  className={`relative h-full overflow-hidden rounded-full transition-[width] duration-500 ease-out ${
+                    isProcessingStriped
+                      ? 'bg-gradient-to-r from-violet-accent to-emerald-accent drovio-progress-stripes'
+                      : 'bg-gradient-to-r from-violet-accent to-violet-hover drovio-progress-shimmer'
+                  }`}
+                  style={{ width: `${Math.max(4, clampedProgress)}%` }}
+                />
+              )}
             </div>
           </div>
 
-          {/* Metrik Bar */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 rounded-lg border border-obsidian-border bg-obsidian-lowest p-3 text-xs">
-            <div>
-              <span className="text-[11px] text-obsidian-faint block">Ukuran</span>
-              <span className="font-medium text-white font-mono">
-                {job.downloadedFormatted || '0 B'} {job.totalFormatted ? `/ ${job.totalFormatted}` : ''}
+          {/* Metrik Bar (Bebas N/A) */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 rounded-lg border border-obsidian-border bg-obsidian-lowest p-3 text-xs">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-[11px] text-obsidian-faint">
+                <HardDrive className="h-3 w-3 shrink-0" />
+                <span>Ukuran</span>
+                {job.totalIsEstimated && job.totalFormatted && (
+                  <span className="rounded bg-obsidian-surface px-1 py-0 text-[9px] text-obsidian-muted border border-obsidian-border">
+                    Est.
+                  </span>
+                )}
+              </div>
+              <span className="mt-0.5 block font-medium text-white font-mono truncate" title={sizeDisplay}>
+                {sizeDisplay}
               </span>
             </div>
-            <div>
-              <span className="text-[11px] text-obsidian-faint block">Kecepatan</span>
-              <span className="font-medium text-violet-accent font-mono">
-                {job.speed || 'Menghitung...'}
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-[11px] text-obsidian-faint">
+                <Gauge className="h-3 w-3 shrink-0" />
+                <span>Kecepatan</span>
+              </div>
+              <span className="mt-0.5 block font-medium text-violet-accent font-mono truncate" title={speedDisplay}>
+                {speedDisplay}
               </span>
             </div>
-            <div className="col-span-2 sm:col-span-1">
-              <span className="text-[11px] text-obsidian-faint block">Sisa Waktu</span>
-              <span className="font-medium text-white font-mono">
-                {job.eta || 'Menghitung...'}
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-[11px] text-obsidian-faint">
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>Sisa Waktu</span>
+              </div>
+              <span className="mt-0.5 block font-medium text-white font-mono truncate" title={etaDisplay}>
+                {etaDisplay}
+              </span>
+            </div>
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-[11px] text-obsidian-faint">
+                <Timer className="h-3 w-3 shrink-0" />
+                <span>Waktu Berjalan</span>
+              </div>
+              <span className="mt-0.5 block font-medium text-obsidian-muted font-mono">
+                {elapsedDisplay}
               </span>
             </div>
           </div>
@@ -227,9 +370,7 @@ export default function ActiveJobCard({
                 <p className="text-xs font-semibold text-emerald-accent">
                   Berkas siap diunduh ke perangkat Anda:
                 </p>
-                <p className="text-xs text-white break-all font-medium">
-                  {cleanFilename}
-                </p>
+                <p className="text-xs text-white break-all font-medium">{cleanFilename}</p>
                 {job.outputSizeFormatted && (
                   <p className="text-[11px] text-obsidian-muted">
                     Ukuran:{' '}
@@ -293,8 +434,12 @@ export default function ActiveJobCard({
             <div className="flex items-start gap-3">
               <AlertCircle className="h-5 w-5 text-crimson-accent shrink-0 mt-0.5" />
               <div className="flex-1 space-y-1">
-                <p className="text-xs font-semibold text-crimson-accent">Tidak dapat mengunduh media:</p>
-                <p className="text-xs text-obsidian-muted">{job.errorMessage || 'Proses unduhan gagal. Pastikan tautan masih aktif.'}</p>
+                <p className="text-xs font-semibold text-crimson-accent">
+                  Tidak dapat mengunduh media:
+                </p>
+                <p className="text-xs text-obsidian-muted">
+                  {job.errorMessage || 'Proses unduhan gagal. Pastikan tautan masih aktif.'}
+                </p>
               </div>
             </div>
           </div>

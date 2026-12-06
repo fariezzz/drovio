@@ -21,9 +21,25 @@ interface MediaPreviewCardProps {
   onStartDownload: (
     type: 'video' | 'audio',
     qualityId: string,
-    options?: { trimStart?: string; trimEnd?: string; subtitleLang?: string; youtubeClient?: 'android' }
+    options?: {
+      trimStart?: string;
+      trimEnd?: string;
+      subtitleLang?: string;
+      youtubeClient?: 'android';
+      estimatedSizeBytes?: number;
+      durationSeconds?: number;
+    }
   ) => void;
   isStarting: boolean;
+}
+
+function formatEstimatedSize(bytes?: number): string | undefined {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return undefined;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / Math.pow(1024, i);
+  const decimals = i === 0 ? 0 : value >= 100 ? 1 : 2;
+  return `~${value.toFixed(decimals)} ${units[i]}`;
 }
 
 export default function MediaPreviewCard({
@@ -52,6 +68,24 @@ export default function MediaPreviewCard({
   const currentOptions: QualityOption[] =
     selectedType === 'video' ? preview.videoQualities : preview.audioQualities;
 
+  const isClipTrimmed =
+    hasKnownDuration && isTrimEnabled && (startSec > 0.05 || endSec < totalDuration - 0.1);
+  const trimRatio =
+    isClipTrimmed && totalDuration > 0
+      ? Math.max(0.01, Math.min(1, (endSec - startSec) / totalDuration))
+      : 1;
+
+  const getDisplaySize = (opt: QualityOption): { bytes?: number; label?: string } => {
+    if (typeof opt.sizeBytes === 'number' && opt.sizeBytes > 0) {
+      if (isClipTrimmed) {
+        const scaled = Math.max(1024, Math.round(opt.sizeBytes * trimRatio));
+        return { bytes: scaled, label: formatEstimatedSize(scaled) };
+      }
+      return { bytes: opt.sizeBytes, label: opt.sizeFormatted || formatEstimatedSize(opt.sizeBytes) };
+    }
+    return { bytes: undefined, label: opt.sizeFormatted };
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -65,17 +99,18 @@ export default function MediaPreviewCard({
           }
         : {};
 
+    const chosenOpt = currentOptions.find((o) => o.id === selectedQuality);
+    const chosenSize = chosenOpt ? getDisplaySize(chosenOpt) : {};
+
     onStartDownload(selectedType, selectedQuality, {
       ...trimOptions,
       subtitleLang:
         selectedType === 'video' && selectedSubtitle !== 'none'
           ? selectedSubtitle
           : undefined,
-      // Kalau preview didapat lewat fallback Android, unduhan harus
-      // langsung pakai Android juga — kalau tidak, unduhan akan mencoba
-      // web dulu, gagal bot-check, baru retry (buang waktu, tapi tetap
-      // berhasil lewat retry otomatis di job-queue).
       youtubeClient: preview.youtubeFallback ? 'android' : undefined,
+      estimatedSizeBytes: chosenSize.bytes,
+      durationSeconds: hasKnownDuration ? totalDuration : undefined,
     });
   };
 
@@ -181,6 +216,7 @@ export default function MediaPreviewCard({
             <div className="space-y-1.5">
               {currentOptions.map((opt) => {
                 const isSelected = selectedQuality === opt.id;
+                const displaySize = getDisplaySize(opt);
                 return (
                   <div
                     key={opt.id}
@@ -221,9 +257,14 @@ export default function MediaPreviewCard({
                       </div>
                     </div>
 
-                    {/* Ukuran Berkas */}
-                    {opt.sizeFormatted && (
-                      <div className="shrink-0 text-right ml-2 font-mono">
+                    {/* Ukuran Berkas (dinamis menyesuaikan durasi trim) */}
+                    {displaySize.label && (
+                      <div className="shrink-0 text-right ml-2 font-mono flex items-center gap-1.5">
+                        {isClipTrimmed && (
+                          <span className="hidden sm:inline-block rounded bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-400 border border-cyan-500/30">
+                            Potongan
+                          </span>
+                        )}
                         <span
                           className={`inline-block rounded px-2 py-0.5 text-xs font-semibold ${
                             isSelected
@@ -231,7 +272,7 @@ export default function MediaPreviewCard({
                               : 'bg-obsidian-surface text-obsidian-muted border border-obsidian-border'
                           }`}
                         >
-                          {opt.sizeFormatted}
+                          {displaySize.label}
                         </span>
                       </div>
                     )}
